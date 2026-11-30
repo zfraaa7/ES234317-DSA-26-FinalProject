@@ -1,5 +1,14 @@
+/**
+ * ES234317-Algorithm and Data Structures
+ * Semester Ganjil, 2026/2027
+ * Group Capstone Project
+ * Group #1
+ * 1 - 5026251059 - Zafira Najla Rinjani (zfraaa7)
+ * 2 - 5026251131 - Najmi Ufaira Azzani (najmiufaira)
+ */
 package maze;
 
+import java.util.ArrayList;
 import java.util.List;
 
 public final class Maze {
@@ -46,9 +55,19 @@ public final class Maze {
                 && rows.get(p.row()).charAt(p.col()) != '#';
     }
 
+    private static final int[][] DIRS = {{-1, 0}, {0, 1}, {1, 0}, {0, -1}};
+
     /** Legal destinations one move from an open cell. */
     public List<Cell> neighbours(Cell p) {
         // TODO A: choose a fixed direction order, filter via open(), and document it.
-        return List.of();
+
+        List<Cell> result = new ArrayList<>();
+        if (!open(p)) return result;
+        for (int[] d : DIRS) {
+            Cell next = p.offset(d[0], d[1]);
+            if (open(next)) result.add(next);
+        }
+        
+        return result;
     }
 }
