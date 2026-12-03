@@ -44,7 +44,14 @@ public final class MazeApp extends JPanel {
     static final String SFX_WIN     = "";   // saat sampai di pintu exit
     static final String SFX_RESTART = "";   // saat Restart
     static final String SFX_NEXT    = "";   // saat maze baru muncul
+    static final String SFX_DEAD    = "";   // saat ketangkap monster
     // =====================================================================
+
+    // ---- Pengaturan monster (waktu dalam milidetik) ----
+    private static final int MONSTER_DELAY = 2500;   // jeda sebelum muncul, dihitung dari langkah pertama
+    private static final int MONSTER_STEP = 650;     // jeda tiap langkah di level 1 (makin kecil makin cepat)
+    private static final int MONSTER_FASTER = 50;    // pengurangan jeda tiap naik level
+    private static final int MONSTER_FASTEST = 350;  // batas paling cepat
 
     private static final int T = 56; // ukuran logis satu tile (papan di-skala otomatis)
 
@@ -55,11 +62,16 @@ public final class MazeApp extends JPanel {
     private final SoundFx sfx = new SoundFx();
     private javax.swing.Timer advance;   // jeda sebelum pindah level otomatis
     private Cell hint;
+    private Cell monster;                  // null = monster belum muncul
+    private boolean dead;
+    private javax.swing.Timer hunter;      // menggerakkan monster
+    private javax.swing.Timer revive;      // jeda setelah mati sebelum ulang
 
     public MazeApp(GameState initial) {
         super(new BorderLayout(8, 8));
         this.game = initial;
         this.board = new Board(); // dibuat setelah game terisi
+        resetMonster();
         setBackground(new Color(28, 32, 48));
         setBorder(new EmptyBorder(12, 12, 12, 12));
 
@@ -69,6 +81,7 @@ public final class MazeApp extends JPanel {
         sfx.load("win", SFX_WIN, SoundFx.tone(1040, 450));
         sfx.load("restart", SFX_RESTART, SoundFx.tone(440, 150));
         sfx.load("next", SFX_NEXT, SoundFx.tone(740, 220));
+        sfx.load("dead", SFX_DEAD, SoundFx.thud(700));
 
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.CENTER, 6, 0));
         bar.setOpaque(false);
@@ -82,6 +95,7 @@ public final class MazeApp extends JPanel {
         JButton reset = styled(new JButton("Restart"));
         reset.addActionListener(e -> {
             stopAdvance();
+            resetMonster();
             this.game.reset();
             hint = null;
             board.snap();
@@ -114,16 +128,20 @@ public final class MazeApp extends JPanel {
     private void direction(JPanel bar, String label, String key, int dr, int dc) {
         Action action = new AbstractAction(label) {
             public void actionPerformed(ActionEvent event) {
+                if (dead) return;
                 if (game.won()) { draw("Exit reached! Next level is coming..."); return; }
                 boolean moved = game.move(dr, dc);
                 if (moved) {
                     hint = null;
                     board.face(dc);
                     if (game.won()) {
+                        hunter.stop();
                         sfx.play("win");
                         scheduleNext();
                     } else {
                         sfx.play("move");
+                        if (game.player().equals(monster)) { die(); return; }
+                        if (!hunter.isRunning()) hunter.start();
                     }
                 } else {
                     board.bump(dr, dc);
@@ -139,6 +157,7 @@ public final class MazeApp extends JPanel {
     }
 
     private void showHint() {
+        if (dead) return;
         if (game.won()) { draw("Already at the exit."); return; }
         try {
             List<Cell> route = game.route();
@@ -148,6 +167,77 @@ public final class MazeApp extends JPanel {
         } catch (UnsupportedOperationException unfinished) {
             draw(unfinished.getMessage());
         }
+    }
+
+    // ------------------------------------------------------------------
+    //  Monster: muncul dari petak start, lalu mengejar lewat jalur terpendek
+    // ------------------------------------------------------------------
+    private void moveMonster() {
+        if (dead || game.won()) { hunter.stop(); return; }
+        if (monster == null) {
+            // tunggu sampai kucing cukup jauh dari start, supaya tidak langsung mati
+            Cell s = game.maze().start(), c = game.player();
+            if (Math.abs(c.row() - s.row()) + Math.abs(c.col() - s.col()) < 2) return;
+            monster = s;
+            board.snapMonster();
+            hunter.setDelay(Math.max(MONSTER_FASTEST, MONSTER_STEP - MONSTER_FASTER * (level - 1)));
+            draw("Awas, monsternya muncul! Lari!");
+        } else {
+            monster = chase(game.maze(), monster, game.player());
+        }
+        if (monster.equals(game.player())) die();
+        else board.repaint();
+    }
+
+    /** BFS dari target ke arah monster; hasilnya satu langkah terdekat menuju target. */
+    static Cell chase(Maze maze, Cell from, Cell target) {
+        if (from.equals(target)) return from;
+        int[][] dirs = {{-1, 0}, {0, 1}, {1, 0}, {0, -1}};
+        boolean[][] seen = new boolean[maze.height()][maze.width()];
+        Deque<Cell> queue = new ArrayDeque<>();
+        queue.add(target);
+        seen[target.row()][target.col()] = true;
+        while (!queue.isEmpty()) {
+            Cell cur = queue.poll();
+            for (int[] d : dirs) {
+                Cell n = cur.offset(d[0], d[1]);
+                if (n.row() < 0 || n.row() >= maze.height() || n.col() < 0 || n.col() >= maze.width()
+                        || seen[n.row()][n.col()] || !maze.open(n)) continue;
+                if (n.equals(from)) return cur;
+                seen[n.row()][n.col()] = true;
+                queue.add(n);
+            }
+        }
+        return from;
+    }
+
+    /** Ketangkap: tampilkan sebentar, lalu ulang dari level 1. */
+    private void die() {
+        dead = true;
+        hint = null;
+        hunter.stop();
+        sfx.play("dead");
+        draw("MATI! Kamu ketangkap monster. Ulang dari awal...");
+        revive = new javax.swing.Timer(1800, e -> restartFromBeginning());
+        revive.setRepeats(false);
+        revive.start();
+    }
+
+    private void restartFromBeginning() {
+        resetMonster();
+        level = 1;
+        game = new GameState(DEMO, FINDER);
+        board.reload();
+        sfx.play("restart");
+        draw("Mulai lagi dari level 1. Hati-hati!");
+    }
+
+    private void resetMonster() {
+        if (hunter != null) hunter.stop();
+        if (revive != null) revive.stop();
+        hunter = new javax.swing.Timer(MONSTER_DELAY, e -> moveMonster());
+        monster = null;
+        dead = false;
     }
 
     // ------------------------------------------------------------------
@@ -167,6 +257,7 @@ public final class MazeApp extends JPanel {
     /** Buat maze acak untuk level n (makin tinggi makin besar), lalu ganti game. */
     private void loadLevel(int n) {
         stopAdvance();
+        resetMonster();
         level = n;
         game = new GameState(generate(n), FINDER);
         hint = null;
@@ -257,6 +348,7 @@ public final class MazeApp extends JPanel {
     // ------------------------------------------------------------------
     private final class Board extends JPanel {
         private double px, py;                 // posisi kucing (koordinat logis)
+        private double mx, my;                 // posisi monster (koordinat logis)
         private int faceX = 1;                 // arah hadap: -1 kiri, 1 kanan
         private long bumpAt = -1;              // waktu terakhir nabrak
         private int bumpDr, bumpDc;            // arah tabrakan
@@ -273,6 +365,10 @@ public final class MazeApp extends JPanel {
                 py += (ty - py) * 0.35;
                 if (Math.abs(tx - px) < 0.5) px = tx;
                 if (Math.abs(ty - py) < 0.5) py = ty;
+                if (monster != null) {
+                    mx += (monster.col() * T - mx) * 0.25;
+                    my += (monster.row() * T - my) * 0.25;
+                }
                 repaint();
             }).start();
         }
@@ -292,6 +388,11 @@ public final class MazeApp extends JPanel {
         void snap() {
             px = game.player().col() * T;
             py = game.player().row() * T;
+        }
+
+        void snapMonster() {
+            mx = monster.col() * T;
+            my = monster.row() * T;
         }
 
         void face(int dc) { if (dc != 0) faceX = dc; }
@@ -341,6 +442,11 @@ public final class MazeApp extends JPanel {
                 }
             }
             cat(g, px, py, time, bumpT);
+            if (monster != null) monster(g, mx, my, time);
+            if (dead) {                                          // layar memerah saat mati
+                g.setColor(new Color(180, 0, 0, 110));
+                g.fillRect(0, 0, maze.width() * T, maze.height() * T);
+            }
             g.dispose();
         }
 
@@ -429,6 +535,30 @@ public final class MazeApp extends JPanel {
             g.setFont(g.getFont().deriveFont(Font.BOLD, 22f));
             FontMetrics fm = g.getFontMetrics();
             g.drawString("+", x + (T - fm.stringWidth("+")) / 2, y + (T + fm.getAscent()) / 2 - 3);
+        }
+
+        /** Monster ungu bertanduk yang melayang. */
+        private void monster(Graphics2D g, double x, double y, double time) {
+            int cx = (int) (x + T / 2), cy = (int) (y + T / 2 + Math.sin(time * 8) * 3);
+            g.setColor(new Color(0, 0, 0, 60));
+            g.fillOval(cx - 15, (int) y + T - 12, 30, 8);
+            g.setColor(new Color(235, 225, 200));                // tanduk
+            g.fillPolygon(new int[]{cx - 15, cx - 6, cx - 19}, new int[]{cy - 10, cy - 17, cy - 26}, 3);
+            g.fillPolygon(new int[]{cx + 15, cx + 6, cx + 19}, new int[]{cy - 10, cy - 17, cy - 26}, 3);
+            g.setColor(new Color(110, 50, 150));                 // badan
+            g.fillOval(cx - 19, cy - 19, 38, 36);
+            for (int i = 0; i < 4; i++) g.fillOval(cx - 19 + i * 10, cy + 8, 9, 13);
+            g.setColor(new Color(255, 230, 60));                 // mata
+            g.fillOval(cx - 12, cy - 10, 10, 9);
+            g.fillOval(cx + 2, cy - 10, 10, 9);
+            g.setColor(new Color(180, 0, 0));
+            g.fillOval(cx - 8, cy - 8, 4, 5);
+            g.fillOval(cx + 4, cy - 8, 4, 5);
+            g.setColor(new Color(40, 10, 40));                   // mulut + taring
+            g.fillRoundRect(cx - 10, cy + 3, 20, 8, 8, 8);
+            g.setColor(Color.WHITE);
+            g.fillPolygon(new int[]{cx - 7, cx - 3, cx - 5}, new int[]{cy + 3, cy + 3, cy + 8}, 3);
+            g.fillPolygon(new int[]{cx + 3, cx + 7, cx + 5}, new int[]{cy + 3, cy + 3, cy + 8}, 3);
         }
 
         /** Karakter kucing: melompat kecil saat berjalan, terpental saat nabrak. */
