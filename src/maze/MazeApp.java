@@ -13,7 +13,6 @@ import java.awt.event.ActionEvent;
 import java.awt.geom.*;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.net.URL;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -35,6 +34,7 @@ import javax.swing.border.EmptyBorder;
  * Kalau waktu habis atau tertangkap, arena runtuh, karakter jatuh, lalu muncul GAME OVER.
  * Karakter bisa dipilih: kucing atau tikus (tema dapur, hint berupa jejak keju).
  */
+@SuppressWarnings("serial")   // JPanel bersifat Serializable, tapi game ini tidak pernah diserialisasi
 public final class MazeApp extends JPanel {
     static final Maze DEMO = new Maze("S..#...", ".#.#.#.", "...#.#.", ".#...#E", ".......");
     private static final PathFinder FINDER = new BfsFinder();
@@ -69,9 +69,10 @@ public final class MazeApp extends JPanel {
     private static final long HINT_SHOW_MS = 4_500;        // lama Hint menyala
     private static final int PANIC_SECONDS = 10;           // mulai alarm dan lampu merah
     private static final long FALL_MS = 3_000;             // lama animasi arena runtuh
-    private static final double HERO_HANG = 0.18;          // karakter "melayang" sebentar sebelum jatuh
+    private static final double HERO_HANG = 0.4;           // karakter kaget ("!") sebentar sebelum jatuh, ala kartun
 
     private static final int T = 56; // ukuran logis satu tile (papan di-skala otomatis)
+    private static final Color WALL_WHITE = new Color(252, 248, 240);   // warna tembok labirin
 
     /** Waktu = langkah tercepat + 1 detik (route.size() = langkah + 1). */
     private static long budgetMs(GameState s) { return Math.max(5, s.route().size()) * 1000L; }
@@ -384,9 +385,11 @@ public final class MazeApp extends JPanel {
                     return;
                 }
                 if (phase != Phase.PLAYING) return;
+                Cell before = game.player();
                 boolean moved = game.move(dr, dc);
                 if (moved) {
                     runMoves++;
+                    board.puff(before, dr, dc);   // debu kartun di petak yang ditinggalkan
                     hint = null;
                     board.face(dc);
                     if (game.won()) win();
@@ -605,7 +608,7 @@ public final class MazeApp extends JPanel {
         if (hero == Hero.MOUSE) {   // tema tikus: dapur malam yang hangat
             g.setPaint(new GradientPaint(0, 0, new Color(38, 26, 18), 0, getHeight(), new Color(64, 40, 24)));
         } else {
-            g.setPaint(new GradientPaint(0, 0, new Color(18, 20, 36), 0, getHeight(), new Color(36, 24, 56)));
+            g.setPaint(new GradientPaint(0, 0, new Color(50, 30, 40), 0, getHeight(), new Color(82, 46, 52)));   // ruang tamu malam
         }
         g.fillRect(0, 0, getWidth(), getHeight());
         if (panic) {   // seluruh jendela ikut berkedip merah
@@ -875,6 +878,7 @@ public final class MazeApp extends JPanel {
         /** Dipanggil saat game diganti (maze baru). */
         void reload() {
             bumpAt = -1;
+            puffs.clear();
             bumpCell = null;
             faceX = 1;
             snap();
@@ -896,6 +900,62 @@ public final class MazeApp extends JPanel {
         }
 
         void face(int dc) { if (dc != 0) faceX = dc; }
+
+        // debu kartun: {x, y, waktu muncul, arah x, arah y}
+        private final List<double[]> puffs = new ArrayList<>();
+
+        void puff(Cell from, int dr, int dc) {
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < 3; i++) {
+                double side = (i - 1) * 7;
+                puffs.add(new double[]{from.col() * T + T / 2.0 - dc * 8 + (dr != 0 ? side : 0),
+                        from.row() * T + T * 0.72 - dr * 6 + (dc != 0 ? side * 0.5 : 0), now + i * 40, -dc, -dr});
+            }
+        }
+
+        private void drawPuffs(Graphics2D g, long now) {
+            puffs.removeIf(p -> now - p[2] > 500);
+            for (double[] p : puffs) {
+                double age = (now - p[2]) / 500.0;
+                if (age < 0) continue;
+                double r = 4 + age * 9;
+                double x = p[0] + p[3] * age * 10, y = p[1] + p[4] * age * 10 - age * 6;
+                g.setColor(new Color(235, 230, 220, al(170 * (1 - age))));
+                g.fill(new Ellipse2D.Double(x - r, y - r, r * 2, r * 2));
+            }
+        }
+
+        /** Bintang berputar di atas kepala setelah menabrak tembok. */
+        private void dizzyStars(Graphics2D g, double cx, double cy, double age) {
+            double fade = Math.min(1, (0.8 - age) / 0.25);
+            for (int i = 0; i < 3; i++) {
+                double a = age * 9 + i * Math.PI * 2 / 3;
+                double sx = cx + Math.cos(a) * 16, sy = cy + Math.sin(a) * 5;
+                Path2D star = new Path2D.Double();
+                for (int k = 0; k < 10; k++) {
+                    double rr = k % 2 == 0 ? 5.5 : 2.4, ang = -Math.PI / 2 + k * Math.PI / 5;
+                    double xx = sx + Math.cos(ang) * rr, yy = sy + Math.sin(ang) * rr;
+                    if (k == 0) star.moveTo(xx, yy); else star.lineTo(xx, yy);
+                }
+                star.closePath();
+                g.setColor(new Color(255, 214, 60, al(255 * fade)));
+                g.fill(star);
+                g.setColor(new Color(170, 110, 20, al(255 * fade)));
+                g.setStroke(new BasicStroke(1f));
+                g.draw(star);
+            }
+        }
+
+        /** Gelembung "!" saat karakter sadar lantainya hilang. */
+        private void shock(Graphics2D g, double cx, double cy) {
+            g.setColor(Color.WHITE);
+            g.fill(new RoundRectangle2D.Double(cx - 8, cy - 12, 16, 20, 8, 8));
+            g.fillPolygon(new int[]{(int) cx - 4, (int) cx + 2, (int) cx - 8}, new int[]{(int) cy + 6, (int) cy + 6, (int) cy + 13}, 3);
+            g.setColor(new Color(60, 40, 40));
+            g.setStroke(new BasicStroke(1.5f));
+            g.draw(new RoundRectangle2D.Double(cx - 8, cy - 12, 16, 20, 8, 8));
+            label(g, "!", sans(16f), new Color(220, 40, 40), cx, cy - 2, false);
+        }
 
         void bump(int dr, int dc) {
             bumpAt = System.currentTimeMillis();
@@ -922,9 +982,11 @@ public final class MazeApp extends JPanel {
                 return;
             }
 
-            // skala otomatis: papan memenuhi panel dan selalu di tengah
-            double scale = Math.max(0.05, Math.min((getWidth() - 44) / mw, (getHeight() - 44) / mh));
+            // skala otomatis: papan di tengah, sisakan pinggiran untuk perabot di sekeliling arena
+            double margin = Math.max(54, Math.min(getWidth(), getHeight()) * 0.14);
+            double scale = Math.max(0.05, Math.min((getWidth() - 2 * margin) / mw, (getHeight() - 2 * margin) / mh));
             double offX = (getWidth() - mw * scale) / 2, offY = (getHeight() - mh * scale) / 2;
+            surroundings(g, offX, offY, mw * scale, mh * scale, Math.min(offX, offY), time);
 
             // getaran: gemuruh saat arena runtuh, halus saat lampu merah menyala
             double shakeX = 0, shakeY = 0;
@@ -952,13 +1014,11 @@ public final class MazeApp extends JPanel {
         private void drawRoom(Graphics2D w, Maze maze, long now, double time) {
             double mw = maze.width() * T, mh = maze.height() * T;
             boolean mouseTheme = hero == Hero.MOUSE;
-            // bingkai ruangan
-            w.setColor(new Color(0, 0, 0, 120));
-            w.fill(new RoundRectangle2D.Double(-6, 4, mw + 12, mh + 14, 28, 28));
-            w.setColor(mouseTheme ? new Color(120, 82, 50) : new Color(78, 66, 112));
-            w.fill(new RoundRectangle2D.Double(-12, -12, mw + 24, mh + 24, 26, 26));
-            w.setColor(mouseTheme ? new Color(44, 30, 20) : new Color(30, 26, 48));
-            w.fill(new RoundRectangle2D.Double(-6, -6, mw + 12, mh + 12, 10, 10));
+            // bingkai putih tebal seperti labirin di buku cerita, dengan bayangan lembut
+            w.setColor(mouseTheme ? new Color(30, 80, 70, 60) : new Color(110, 50, 60, 60));
+            w.fill(new RoundRectangle2D.Double(-10, -2, mw + 20, mh + 20, 22, 22));
+            w.setColor(WALL_WHITE);
+            w.fill(new RoundRectangle2D.Double(-10, -10, mw + 20, mh + 20, 22, 22));
 
             boolean falling = (phase == Phase.FALLING || phase == Phase.GAME_OVER) && fallDelay != null;
             double ft = falling ? fallTime(now) : -1;
@@ -1018,12 +1078,23 @@ public final class MazeApp extends JPanel {
 
             if (hint != null && phase == Phase.PLAYING) hintFx(w, hintPath, now);
 
+            // panah penanda masuk dan keluar (memantul pelan)
+            if (phase == Phase.PLAYING) {
+                if (!game.player().equals(maze.start())) marker(w, maze.start(), time, new Color(110, 150, 220));
+                marker(w, maze.exit(), time + 0.6, new Color(226, 88, 70));
+            }
+
             // 4) karakter yang masih berdiri
             Cell pl = game.player();
             boolean heroDown = falling && ft >= fallDelay[pl.row()][pl.col()] + HERO_HANG;
+            if (!falling) drawPuffs(w, now);
             if (!heroDown) {
                 boolean hanging = falling && ft >= fallDelay[pl.row()][pl.col()];
-                heroSprite(w, px, py - (hanging ? 6 : 0), time, bumpT);   // melompat kaget sebelum jatuh
+                double jump = hanging ? Math.sin(Math.min(1, (ft - fallDelay[pl.row()][pl.col()]) / 0.2) * Math.PI / 2) * 10 : 0;
+                heroSprite(w, px, py - jump, time, bumpT);              // melompat kaget sebelum jatuh
+                if (hanging) shock(w, px + T / 2.0 + 16, py - jump - 4);
+                double bumpAge = (now - bumpAt) / 1000.0;
+                if (!falling && bumpAt >= 0 && bumpAge < 0.8) dizzyStars(w, px + T / 2.0, py + 4, bumpAge);
             }
         }
 
@@ -1080,58 +1151,256 @@ public final class MazeApp extends JPanel {
             else cat(g, x, y, time, bumpT);
         }
 
+        // ==============================================================
+        //  Arena gaya buku cerita: jalan pastel bertekstur kertas, tembok putih tipis
+        //  (kucing = jalan merah muda, tikus = jalan hijau mint)
+        // ==============================================================
         private void floor(Graphics2D g, int x, int y, int r, int c) {
-            if (hero == Hero.MOUSE) { kitchenFloor(g, x, y, r, c); return; }
-            g.setColor((r + c) % 2 == 0 ? new Color(214, 236, 222) : new Color(198, 224, 208));
+            boolean m = hero == Hero.MOUSE;
+            g.setColor(m ? new Color(166, 216, 198) : new Color(242, 166, 186));
             g.fillRect(x, y, T, T);
+            Random rr = new Random(r * 7919L + c * 104729L);          // bintik tekstur kertas
+            for (int i = 0; i < 7; i++) {
+                double dx = rr.nextDouble() * T, dy = rr.nextDouble() * T, d = 1.5 + rr.nextDouble() * 2.2;
+                g.setColor(rr.nextBoolean() ? new Color(255, 255, 255, 70)
+                        : (m ? new Color(90, 150, 130, 45) : new Color(200, 100, 130, 45)));
+                g.fill(new Ellipse2D.Double(x + dx, y + dy, d, d));
+            }
         }
 
-        /** Tembok bata: warna, susunan bata, lumut, dan retakan berbeda tiap blok. */
+        private boolean isWall(Maze m, int r, int c) {
+            if (r < 0 || c < 0 || r >= m.height() || c >= m.width()) return true;   // tepi papan ikut tersambung
+            return !m.open(new Cell(r, c));
+        }
+
+        /** Tembok: dasar jalan + garis putih tebal yang tersambung ke tembok tetangganya. */
         private void wall(Graphics2D g, int x, int y, int r, int c) {
-            if (hero == Hero.MOUSE) { stoneWall(g, x, y, r, c); return; }
-            int h = Math.floorMod(r * 31 + c * 17 + r * c * 7, 4);
-            Color[] tones = {
-                new Color(120, 82, 78), new Color(132, 90, 84),
-                new Color(108, 76, 80), new Color(126, 98, 88)
-            };
-            g.setColor(tones[h]);
-            g.fillRect(x, y, T, T);
-            g.setColor(new Color(70, 48, 50));
+            floor(g, x, y, r, c);
+            Maze m = game.maze();
+            double tw = T * 0.58, cx = x + T / 2.0, cy = y + T / 2.0;
+            Area bar = new Area(new RoundRectangle2D.Double(cx - tw / 2, cy - tw / 2, tw, tw, tw * 0.6, tw * 0.6));
+            if (isWall(m, r - 1, c)) bar.add(new Area(new Rectangle2D.Double(cx - tw / 2, y, tw, T / 2.0)));
+            if (isWall(m, r + 1, c)) bar.add(new Area(new Rectangle2D.Double(cx - tw / 2, cy, tw, T / 2.0)));
+            if (isWall(m, r, c - 1)) bar.add(new Area(new Rectangle2D.Double(x, cy - tw / 2, T / 2.0, tw)));
+            if (isWall(m, r, c + 1)) bar.add(new Area(new Rectangle2D.Double(cx, cy - tw / 2, T / 2.0, tw)));
+            Graphics2D s2 = (Graphics2D) g.create();
+            s2.clip(new Rectangle2D.Double(x, y, T, T));
+            s2.translate(0, 3);
+            s2.setColor(hero == Hero.MOUSE ? new Color(60, 120, 100, 70) : new Color(170, 80, 110, 70));
+            s2.fill(bar);
+            s2.dispose();
+            g.setColor(WALL_WHITE);
+            g.fill(bar);
+        }
+
+        /** Panah penanda di atas petak (masuk = biru, keluar = merah). */
+        private void marker(Graphics2D g, Cell p, double time, Color col) {
+            double bounce = Math.abs(Math.sin(time * 3)) * 6;
+            double cx = p.col() * T + T / 2.0, top = p.row() * T - 4 - bounce;
+            Path2D a = new Path2D.Double();
+            a.moveTo(cx - 6, top - 22);
+            a.lineTo(cx + 6, top - 22);
+            a.lineTo(cx + 6, top - 10);
+            a.lineTo(cx + 13, top - 10);
+            a.lineTo(cx, top + 4);
+            a.lineTo(cx - 13, top - 10);
+            a.lineTo(cx - 6, top - 10);
+            a.closePath();
+            g.setColor(Color.WHITE);
+            g.setStroke(new BasicStroke(4f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            g.draw(a);
+            g.setColor(col);
+            g.fill(a);
             g.setStroke(new BasicStroke(1f));
-            int rowH = T / 4;
-            for (int i = 0; i < 4; i++) {
-                int yy = y + i * rowH;
-                g.drawLine(x, yy, x + T, yy);
-                int shift = ((i + h) % 2 == 0) ? 0 : T / 4;
-                for (int bx = x + shift; bx < x + T; bx += T / 2) {
-                    g.drawLine(bx, yy, bx, yy + rowH);
+        }
+
+        // ==============================================================
+        //  Sekeliling arena: lantai ruangan + perabot (pengganti pepohonan di peta)
+        // ==============================================================
+        private enum Decor { PLANT, LAMP, SOFA, ARMCHAIR, SHELF, TV, FRIDGE, STOVE, TABLE, CHEESE, SACK }
+
+        private void surroundings(Graphics2D g, double bx, double by, double bw, double bh, double m, double time) {
+            int W = getWidth(), H = getHeight();
+            boolean mouseRoom = hero == Hero.MOUSE;
+            Graphics2D f = (Graphics2D) g.create();
+            f.clip(new RoundRectangle2D.Double(0, 0, W, H, 26, 26));
+            if (mouseRoom) {                                          // lantai dapur: ubin besar
+                int tile = Math.max(40, (int) (m * 0.75));
+                for (int y = 0; y < H; y += tile)
+                    for (int x = 0; x < W; x += tile) {
+                        f.setColor(((x + y) / tile) % 2 == 0 ? new Color(238, 228, 206) : new Color(224, 210, 184));
+                        f.fillRect(x, y, tile, tile);
+                    }
+            } else {                                                  // lantai ruang tamu: papan kayu
+                int plank = Math.max(26, (int) (m * 0.38));
+                for (int y = 0, row = 0; y < H; y += plank, row++) {
+                    f.setColor(row % 2 == 0 ? new Color(204, 156, 106) : new Color(196, 148, 98));
+                    f.fillRect(0, y, W, plank);
+                    f.setColor(new Color(150, 104, 62, 120));
+                    f.drawLine(0, y, W, y);
+                    for (int x = (row % 3) * 70; x < W; x += 210) f.drawLine(x, y, x, y + plank);
                 }
             }
-            int v = Math.floorMod(r * 13 + c * 29 + r * c * 5, 11);
-            if (v < 3) {                                       // lumut
-                g.setColor(new Color(90, 140, 80, 150));
-                g.fillOval(x + 4 + v * 5, y + T - 18, 20, 12);
-                g.fillOval(x + 20 + v * 3, y + T - 14, 16, 10);
-            } else if (v == 3 || v == 4) {                      // retakan
-                g.setColor(new Color(45, 30, 32));
-                g.setStroke(new BasicStroke(1.6f));
-                g.drawLine(x + 14, y + 6, x + 24, y + 22);
-                g.drawLine(x + 24, y + 22, x + 18, y + 32);
-                g.drawLine(x + 24, y + 22, x + 36, y + 28);
+            f.setPaint(new RadialGradientPaint(new Point2D.Double(W / 2.0, H / 2.0), (float) Math.hypot(W, H) * 0.6f,
+                    new float[]{0.5f, 1f}, new Color[]{new Color(0, 0, 0, 0), new Color(40, 20, 5, 90)}));
+            f.fillRect(0, 0, W, H);
+
+            double sz = Math.max(30, m * 0.78);
+            Decor[] top = mouseRoom ? new Decor[]{Decor.FRIDGE, Decor.PLANT, Decor.STOVE, Decor.SACK, Decor.PLANT, Decor.TABLE}
+                                    : new Decor[]{Decor.SOFA, Decor.PLANT, Decor.LAMP, Decor.SHELF, Decor.PLANT, Decor.ARMCHAIR};
+            Decor[] bottom = mouseRoom ? new Decor[]{Decor.TABLE, Decor.CHEESE, Decor.PLANT, Decor.SACK, Decor.STOVE, Decor.PLANT}
+                                       : new Decor[]{Decor.TV, Decor.PLANT, Decor.ARMCHAIR, Decor.LAMP, Decor.PLANT, Decor.SHELF};
+            Decor[] side = mouseRoom ? new Decor[]{Decor.PLANT, Decor.CHEESE} : new Decor[]{Decor.PLANT, Decor.LAMP};
+
+            // baris atas dan bawah
+            int n = Math.max(1, (int) ((bw + sz * 0.4) / (sz * 1.35)));
+            for (int i = 0; i < n; i++) {
+                double x = bx + bw * (i + 0.5) / n;
+                decor(f, top[i % top.length], x, by - m * 0.52, sz, time + i);
+                decor(f, bottom[i % bottom.length], x, by + bh + m * 0.52, sz, time + i * 0.7);
             }
-            g.setColor(new Color(255, 255, 255, 40));
-            g.fillRect(x, y, T, 3);
-            g.setColor(new Color(0, 0, 0, 55));
-            g.fillRect(x, y + T - 4, T, 4);
+            // sisi kiri dan kanan
+            int k = Math.max(1, (int) ((bh + sz * 0.4) / (sz * 1.3)));
+            for (int i = 0; i < k; i++) {
+                double y = by + bh * (i + 0.5) / k;
+                decor(f, side[i % side.length], bx - m * 0.52, y, sz * 0.9, time + i);
+                decor(f, side[(i + 1) % side.length], bx + bw + m * 0.52, y, sz * 0.9, time + i * 1.3);
+            }
+            // empat sudut: tanaman besar
+            for (int i = 0; i < 4; i++)
+                decor(f, Decor.PLANT, i % 2 == 0 ? bx - m * 0.52 : bx + bw + m * 0.52,
+                        i < 2 ? by - m * 0.52 : by + bh + m * 0.52, sz, time + i * 2);
+            f.dispose();
         }
 
+        /** Satu perabot sederhana bergaya datar, digambar dalam kotak 60x60 lalu diskala ke ukuran sz. */
+        private void decor(Graphics2D g0, Decor d, double cx, double cy, double sz, double time) {
+            Graphics2D g = (Graphics2D) g0.create();
+            g.translate(cx, cy);
+            g.scale(sz / 60.0, sz / 60.0);
+            g.setColor(new Color(60, 30, 10, 50));                    // bayangan di lantai
+            g.fill(new Ellipse2D.Double(-24, 18, 48, 12));
+            switch (d) {
+                case PLANT -> {
+                    g.setColor(new Color(204, 110, 80));
+                    g.fillPolygon(new int[]{-11, 11, 8, -8}, new int[]{8, 8, 26, 26}, 4);
+                    g.setColor(new Color(226, 136, 104));
+                    g.fillRect(-13, 5, 26, 6);
+                    double sway = Math.sin(time * 1.5) * 0.08;
+                    Color[] leaf = {new Color(84, 160, 100), new Color(64, 140, 88), new Color(110, 182, 112)};
+                    for (int i = 0; i < 5; i++) {
+                        AffineTransform o = g.getTransform();
+                        g.translate(0, 5);
+                        g.rotate(-1.0 + i * 0.5 + sway);
+                        g.setColor(leaf[i % 3]);
+                        g.fill(new Ellipse2D.Double(-5, -26, 10, 26));
+                        g.setTransform(o);
+                    }
+                }
+                case LAMP -> {
+                    g.setColor(new Color(255, 230, 150, al(70 + 30 * Math.sin(time * 2))));
+                    g.fill(new Ellipse2D.Double(-22, -30, 44, 30));
+                    g.setColor(new Color(90, 70, 60));
+                    g.fill(new Ellipse2D.Double(-9, 20, 18, 6));
+                    g.fillRect(-2, -10, 4, 32);
+                    g.setColor(new Color(250, 214, 130));
+                    g.fillPolygon(new int[]{-8, 8, 15, -15}, new int[]{-26, -26, -8, -8}, 4);
+                }
+                case SOFA, ARMCHAIR -> {
+                    boolean sofa = d == Decor.SOFA;
+                    double half = sofa ? 26 : 16;
+                    Color body = sofa ? new Color(206, 92, 96) : new Color(70, 150, 160);
+                    g.setColor(body.darker());
+                    g.fill(new RoundRectangle2D.Double(-half, -16, half * 2, 20, 10, 10));      // sandaran
+                    g.setColor(body);
+                    g.fill(new RoundRectangle2D.Double(-half, -2, half * 2, 18, 8, 8));         // dudukan
+                    g.setColor(body.darker());
+                    g.fill(new RoundRectangle2D.Double(-half - 5, -8, 9, 26, 6, 6));            // lengan
+                    g.fill(new RoundRectangle2D.Double(half - 4, -8, 9, 26, 6, 6));
+                    g.setColor(new Color(255, 255, 255, 60));
+                    if (sofa) g.drawLine(0, 0, 0, 14);
+                    g.setColor(new Color(80, 50, 30));
+                    g.fillRect((int) -half, 18, 4, 5);
+                    g.fillRect((int) half - 4, 18, 4, 5);
+                }
+                case SHELF -> {
+                    g.setColor(new Color(150, 98, 58));
+                    g.fill(new RoundRectangle2D.Double(-18, -28, 36, 52, 4, 4));
+                    g.setColor(new Color(116, 72, 40));
+                    for (int i = 0; i < 3; i++) g.fillRect(-15, -26 + i * 16, 30, 13);
+                    Color[] book = {new Color(220, 90, 80), new Color(80, 140, 210), new Color(240, 200, 80), new Color(100, 180, 120)};
+                    for (int i = 0; i < 3; i++)
+                        for (int j = 0; j < 5; j++)
+                            if ((i + j) % 4 != 3) {
+                                g.setColor(book[(i * 2 + j) % 4]);
+                                g.fillRect(-14 + j * 6, -24 + i * 16, 5, 11);
+                            }
+                }
+                case TV -> {
+                    g.setColor(new Color(130, 84, 50));
+                    g.fill(new RoundRectangle2D.Double(-24, 6, 48, 16, 4, 4));
+                    g.setColor(new Color(50, 50, 60));
+                    g.fill(new RoundRectangle2D.Double(-22, -24, 44, 30, 6, 6));
+                    g.setColor(new Color(110, 170, 210));
+                    g.fill(new RoundRectangle2D.Double(-19, -21, 38, 24, 4, 4));
+                    g.setColor(new Color(255, 255, 255, 90));
+                    g.fillPolygon(new int[]{-19, -6, -14, -19}, new int[]{-21, -21, 3, 3}, 4);
+                }
+                case FRIDGE -> {
+                    g.setColor(new Color(214, 228, 236));
+                    g.fill(new RoundRectangle2D.Double(-15, -30, 30, 54, 8, 8));
+                    g.setColor(new Color(170, 186, 198));
+                    g.drawLine(-15, -10, 15, -10);
+                    g.fillRect(9, -24, 3, 9);
+                    g.fillRect(9, -5, 3, 14);
+                    g.setColor(new Color(240, 120, 110));                 // magnet lucu
+                    g.fill(new Ellipse2D.Double(-9, -2, 6, 6));
+                }
+                case STOVE -> {
+                    g.setColor(new Color(236, 236, 240));
+                    g.fill(new RoundRectangle2D.Double(-20, -18, 40, 42, 6, 6));
+                    g.setColor(new Color(60, 60, 70));
+                    for (int i = 0; i < 4; i++) g.fill(new Ellipse2D.Double(-15 + (i % 2) * 18, -15 + (i / 2) * 11, 12, 8));
+                    g.setColor(new Color(90, 90, 100));
+                    g.fill(new RoundRectangle2D.Double(-14, 6, 28, 14, 4, 4));
+                    g.setColor(new Color(255, 170, 90, al(90 + 60 * Math.sin(time * 3))));
+                    g.fill(new RoundRectangle2D.Double(-11, 9, 22, 8, 3, 3));
+                }
+                case TABLE -> {
+                    g.setColor(new Color(120, 76, 42));
+                    g.fillRect(-16, 0, 4, 22);
+                    g.fillRect(12, 0, 4, 22);
+                    g.setColor(new Color(170, 112, 64));
+                    g.fill(new Ellipse2D.Double(-24, -10, 48, 16));
+                    g.setColor(new Color(240, 240, 245));                 // piring
+                    g.fill(new Ellipse2D.Double(-8, -7, 16, 8));
+                }
+                case CHEESE -> {
+                    g.translate(0, 4);
+                    cheese(g, 1.7, 1);
+                }
+                case SACK -> {
+                    g.setColor(new Color(226, 206, 160));
+                    g.fill(new RoundRectangle2D.Double(-16, -18, 32, 42, 18, 18));
+                    g.setColor(new Color(170, 140, 90));
+                    g.fill(new Ellipse2D.Double(-6, -24, 12, 8));
+                    g.setColor(new Color(150, 120, 80));
+                    g.fill(new Ellipse2D.Double(-8, -2, 16, 10));
+                }
+            }
+            g.dispose();
+        }
+
+        /** Alas start versi ruang tamu: keset bertulisan. */
         private void startPad(Graphics2D g, int x, int y) {
             if (hero == Hero.MOUSE) { rug(g, x, y); return; }
-            g.setColor(new Color(90, 140, 220, 120));
-            g.fillOval(x + 8, y + 12, T - 16, T - 24);
-            g.setColor(new Color(60, 100, 190));
+            g.setColor(new Color(196, 150, 84));
+            g.fill(new RoundRectangle2D.Double(x + 6, y + 14, T - 12, T - 28, 8, 8));
+            g.setColor(new Color(150, 104, 50));
             g.setStroke(new BasicStroke(2f));
-            g.drawOval(x + 8, y + 12, T - 16, T - 24);
+            g.draw(new RoundRectangle2D.Double(x + 9, y + 17, T - 18, T - 34, 6, 6));
+            g.setStroke(new BasicStroke(1f));
+            label(g, "START", sans(9f), new Color(120, 76, 34), x + T / 2.0, y + T / 2.0, false);
         }
 
         /** Pintu exit: bercahaya hijau supaya mudah dicari, terbuka terang saat menang. */
@@ -1189,70 +1458,38 @@ public final class MazeApp extends JPanel {
         // ==============================================================
         //  Tema TIKUS: dapur (lantai kayu, tembok batu, lubang tikus, jejak keju)
         // ==============================================================
-        private void kitchenFloor(Graphics2D g, int x, int y, int r, int c) {
-            Color[] wood = {new Color(214, 170, 118), new Color(204, 160, 108), new Color(222, 180, 128)};
-            int ph = T / 3;
-            for (int i = 0; i < 3; i++) {                          // tiga papan kayu per petak
-                g.setColor(wood[Math.floorMod(r * 7 + c * 3 + i, 3)]);
-                g.fillRect(x, y + i * ph, T, ph + (i == 2 ? T - 3 * ph : 0));
-            }
-            g.setColor(new Color(150, 105, 62));
-            g.setStroke(new BasicStroke(1f));
-            for (int i = 1; i < 3; i++) g.drawLine(x, y + i * ph, x + T, y + i * ph);
-            int seam = Math.floorMod(r * 13 + c * 7, 3);
-            g.drawLine(x + 10 + seam * 14, y, x + 10 + seam * 14, y + ph);
-            g.drawLine(x + 40 - seam * 9, y + ph, x + 40 - seam * 9, y + 2 * ph);
-            g.setColor(new Color(170, 120, 75, 120));             // serat kayu
-            g.drawLine(x + 6, y + ph / 2 + 2, x + 22, y + ph / 2);
-            g.drawLine(x + 30, y + ph + ph / 2, x + 50, y + ph + ph / 2 + 2);
-        }
-
-        private void stoneWall(Graphics2D g, int x, int y, int r, int c) {
-            int h = Math.floorMod(r * 31 + c * 17 + r * c * 7, 4);
-            Color[] tones = {new Color(132, 128, 124), new Color(120, 118, 116),
-                             new Color(140, 134, 126), new Color(126, 122, 120)};
-            g.setColor(new Color(78, 74, 72));                     // nat
-            g.fillRect(x, y, T, T);
-            int half = T / 2;
-            int[][] blocks = {{0, 0, half, half}, {half, 0, half, half}, {0, half, half, half}, {half, half, half, half}};
-            for (int i = 0; i < 4; i++) {
-                int[] b = blocks[i];
-                g.setColor(tones[(h + i) % 4]);
-                g.fill(new RoundRectangle2D.Double(x + b[0] + 2, y + b[1] + 2, b[2] - 4, b[3] - 4, 9, 9));
-                g.setColor(new Color(255, 255, 255, 45));
-                g.fill(new RoundRectangle2D.Double(x + b[0] + 4, y + b[1] + 3, b[2] - 10, 4, 4, 4));
-            }
-            g.setColor(new Color(0, 0, 0, 55));
-            g.fillRect(x, y + T - 4, T, 4);
-        }
-
+        /** Alas start versi dapur: keset bulat merah-putih. */
         private void rug(Graphics2D g, int x, int y) {
-            g.setColor(new Color(190, 60, 60));
+            g.setColor(new Color(200, 66, 66));
             g.fill(new Ellipse2D.Double(x + 6, y + 12, T - 12, T - 24));
-            g.setColor(new Color(245, 225, 200));
+            g.setColor(new Color(250, 236, 220));
             g.setStroke(new BasicStroke(2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND, 1f, new float[]{4f, 4f}, 0f));
             g.draw(new Ellipse2D.Double(x + 10, y + 16, T - 20, T - 32));
             g.setStroke(new BasicStroke(1f));
         }
 
-        /** Exit versi tikus: lubang tikus di dinding batu kecil, bercahaya. */
+        /** Exit versi tikus: lubang tikus di plint lemari, bercahaya. */
         private void mouseHole(Graphics2D g, int x, int y, boolean open, double time) {
             Color glow = open ? new Color(255, 230, 120, al(100 + 60 * Math.sin(time * 6)))
                               : new Color(255, 200, 90, al(60 + 40 * Math.sin(time * 3)));
             g.setColor(glow);
             g.fillOval(x - 4, y - 4, T + 8, T + 8);
-            g.setColor(new Color(120, 116, 112));                  // gundukan batu
-            g.fill(new RoundRectangle2D.Double(x + 4, y + 6, T - 8, T - 8, 26, 26));
-            g.setColor(new Color(150, 146, 140));
-            g.fill(new RoundRectangle2D.Double(x + 7, y + 8, T - 14, 8, 8, 8));
+            g.setColor(new Color(150, 96, 56));                    // potongan dinding kayu
+            g.fill(new RoundRectangle2D.Double(x + 4, y + 6, T - 8, T - 8, 10, 10));
+            g.setColor(new Color(196, 196, 204));
+            g.fill(new RoundRectangle2D.Double(x + 4, y + 6, T - 8, 7, 6, 6));
             Path2D hole = new Path2D.Double();                    // lengkungan lubang
-            hole.moveTo(x + 15, y + T - 4);
-            hole.lineTo(x + 15, y + 30);
-            hole.curveTo(x + 15, y + 14, x + T - 15, y + 14, x + T - 15, y + 30);
-            hole.lineTo(x + T - 15, y + T - 4);
+            hole.moveTo(x + 15, y + T - 2);
+            hole.lineTo(x + 15, y + 32);
+            hole.curveTo(x + 15, y + 17, x + T - 15, y + 17, x + T - 15, y + 32);
+            hole.lineTo(x + T - 15, y + T - 2);
             hole.closePath();
-            g.setColor(open ? new Color(255, 236, 160) : new Color(25, 16, 12));
+            g.setColor(open ? new Color(255, 236, 160) : new Color(30, 18, 12));
             g.fill(hole);
+            g.setColor(new Color(110, 68, 36));
+            g.setStroke(new BasicStroke(2f));
+            g.draw(hole);
+            g.setStroke(new BasicStroke(1f));
         }
 
         /** Hint versi tikus: potongan keju di sepanjang rute terpendek, muncul berurutan. */
@@ -1425,35 +1662,34 @@ public final class MazeApp extends JPanel {
         private void titleScreen(Graphics2D g, double time) {
             int W = getWidth(), H = getHeight();
 
-            // latar: gradasi malam + pola labirin samar yang bergeser pelan
-            g.setPaint(new GradientPaint(0, 0, new Color(22, 18, 48), 0, H, new Color(52, 26, 72)));
+            // latar: dinding ruang tamu kartun (wallpaper bergaris + lampu hangat + lantai kayu)
+            g.setColor(new Color(240, 224, 194));
             g.fillRect(0, 0, W, H);
-            int cell = Math.max(34, H / 13);
-            double drift = (time * 10) % cell;
-            for (int gy = -1; gy <= H / cell + 1; gy++) {
-                for (int gx = -1; gx <= W / cell + 1; gx++) {
-                    int h = Math.floorMod(gx * 73856093 ^ gy * 19349663, 7);
-                    if (h > 2) continue;
-                    g.setColor(new Color(150, 130, 255, h == 0 ? 16 : 9));
-                    g.fill(new RoundRectangle2D.Double(gx * cell + drift + 3, gy * cell + drift + 3,
-                            cell - 6, cell - 6, 10, 10));
-                }
+            int stripe = Math.max(36, W / 30);
+            for (int sx = 0; sx < W + stripe; sx += stripe) {
+                g.setColor(new Color(186, 204, 166));
+                g.fillRect(sx, 0, stripe / 3, H);
+                g.setColor(new Color(214, 120, 110, 150));
+                for (int fy = (sx / stripe) % 2 * 40 + 20; fy < H; fy += 80)
+                    g.fill(new Ellipse2D.Double(sx + stripe * 0.66 - 3, fy, 6, 6));
             }
-
-            // partikel cahaya yang naik pelan
-            for (int i = 0; i < 34; i++) {
-                double sx = (Math.floorMod(i * 7919, 1000) / 1000.0) * W;
-                double sp = 12 + Math.floorMod(i * 131, 25);
-                double sy = H - ((time * sp + Math.floorMod(i * 389, 1000) / 1000.0 * H) % (H + 20));
-                double tw = 0.5 + 0.5 * Math.sin(time * 2 + i);
-                double r = 1.2 + Math.floorMod(i * 17, 3) * 0.8;
-                g.setColor(new Color(255, 225, 160, al(40 + 90 * tw)));
-                g.fill(new Ellipse2D.Double(sx + Math.sin(time + i) * 6 - r, sy - r, r * 2, r * 2));
-            }
-
-            // vinyet supaya fokus ke tengah
-            g.setPaint(new RadialGradientPaint(new Point2D.Float(W / 2f, H * 0.55f), (float) Math.hypot(W, H) * 0.6f,
-                    new float[]{0.45f, 1f}, new Color[]{new Color(0, 0, 0, 0), new Color(0, 0, 0, 150)}));
+            double floorY = H * 0.86;
+            g.setColor(new Color(196, 160, 120));                         // list atas
+            g.fillRect(0, 0, W, Math.max(8, H / 60));
+            g.setColor(new Color(132, 82, 46));                           // plint
+            g.fillRect(0, (int) floorY - Math.max(10, H / 45), W, Math.max(10, H / 45));
+            g.setPaint(new GradientPaint(0, (float) floorY, new Color(168, 112, 66), 0, H, new Color(122, 78, 44)));
+            g.fillRect(0, (int) floorY, W, H - (int) floorY);             // lantai kayu
+            g.setColor(new Color(100, 62, 34, 120));
+            int plank = Math.max(80, W / 9);
+            for (int px0 = 0; px0 < W; px0 += plank) g.drawLine(px0, (int) floorY, px0 - 30, H);
+            // cahaya lampu dari atas yang sedikit berdenyut
+            float glow = (float) (0.85 + 0.15 * Math.sin(time * 1.3));
+            g.setPaint(new RadialGradientPaint(new Point2D.Float(W / 2f, -H * 0.1f), H * 0.95f * glow,
+                    new float[]{0f, 1f}, new Color[]{new Color(255, 236, 170, 110), new Color(255, 236, 170, 0)}));
+            g.fillRect(0, 0, W, H);
+            g.setPaint(new RadialGradientPaint(new Point2D.Float(W / 2f, H * 0.5f), (float) Math.hypot(W, H) * 0.65f,
+                    new float[]{0.55f, 1f}, new Color[]{new Color(0, 0, 0, 0), new Color(60, 30, 10, 110)}));
             g.fillRect(0, 0, W, H);
 
             // judul
@@ -1464,16 +1700,16 @@ public final class MazeApp extends JPanel {
             Font sf = sans(sub);
             double tw = g.getFontMetrics(sf).stringWidth(subText);
             double sy = H * 0.15 + big * 0.62;
-            label(g, subText, sf, new Color(220, 210, 255), W / 2.0, sy, false);
-            g.setStroke(new BasicStroke(1.5f));
-            g.setColor(new Color(220, 210, 255, 90));
+            label(g, subText, sf, new Color(96, 58, 32), W / 2.0, sy, false);
+            g.setStroke(new BasicStroke(2f));
+            g.setColor(new Color(96, 58, 32, 130));
             double lineW = Math.min(90, W * 0.08);
             g.draw(new Line2D.Double(W / 2.0 - tw / 2 - 16 - lineW, sy, W / 2.0 - tw / 2 - 16, sy));
             g.draw(new Line2D.Double(W / 2.0 + tw / 2 + 16, sy, W / 2.0 + tw / 2 + 16 + lineW, sy));
 
             // dua kartu karakter
             double cw = Math.min(W * 0.27, H * 0.40), ch = cw * 1.32;
-            double gap = cw * 0.2, top = Math.max(sy + sub * 2.4, H * 0.53 - ch / 2);
+            double gap = cw * 0.2, top = Math.max(sy + sub * 1.2 + ch * 0.1, H * 0.54 - ch / 2);
             catPick.setRect(W / 2.0 - gap / 2 - cw, top, cw, ch);
             mousePick.setRect(W / 2.0 + gap / 2, top, cw, ch);
             liftCat += ((hero == Hero.CAT ? 1 : 0) - liftCat) * 0.2;
@@ -1483,8 +1719,8 @@ public final class MazeApp extends JPanel {
 
             // petunjuk kecil di bawah
             labelFit(g, "Klik karakter untuk main   |   Kiri / Kanan pilih, Enter mulai   |   M musik",
-                    Math.max(11f, big * 0.17f), new Color(190, 180, 225, 170),
-                    W / 2.0, Math.min(H - 18, top + ch + (H - top - ch) / 2), false, W * 0.9);
+                    Math.max(11f, big * 0.17f), new Color(255, 236, 205),
+                    W / 2.0, (floorY + H) / 2, true, W * 0.9);
         }
 
         /** Satu kartu karakter: panggung bertema, karakter, nama, keterangan hint, dan tombol "main". */
@@ -1506,10 +1742,24 @@ public final class MazeApp extends JPanel {
                 g.fill(new Ellipse2D.Double(-w * 0.45, -hh * 0.35, w * 1.9, hh * 1.7));
             }
             RoundRectangle2D card = new RoundRectangle2D.Double(0, 0, w, hh, 30, 30);
-            g.setColor(new Color(0, 0, 0, 90));
-            g.fill(new RoundRectangle2D.Double(4, 10, w, hh, 30, 30));
+            // digantung seperti pigura: paku + tali
+            double sway = Math.sin(time * 1.6 + (mouseCard ? 1.5 : 0)) * (1 - lift) * 0.8;
+            g.setStroke(new BasicStroke(2f));
+            g.setColor(new Color(110, 70, 40));
+            g.draw(new Line2D.Double(w / 2, -hh * 0.07, w * 0.22, 2));
+            g.draw(new Line2D.Double(w / 2, -hh * 0.07, w * 0.78, 2));
+            g.setColor(new Color(90, 90, 96));
+            g.fill(new Ellipse2D.Double(w / 2 - 5, -hh * 0.07 - 5, 10, 10));
+            g.rotate(Math.toRadians(sway), w / 2, -hh * 0.07);
+            g.setColor(new Color(60, 30, 10, 80));
+            g.fill(new RoundRectangle2D.Double(6, 12, w, hh, 30, 30));
+            g.setColor(new Color(150, 96, 52));                          // bingkai kayu
+            g.fill(new RoundRectangle2D.Double(-7, -7, w + 14, hh + 14, 36, 36));
+            g.setColor(new Color(186, 130, 76));
+            g.setStroke(new BasicStroke(2f));
+            g.draw(new RoundRectangle2D.Double(-4, -4, w + 8, hh + 8, 33, 33));
             g.setPaint(mouseCard ? new GradientPaint(0, 0, new Color(92, 62, 40), 0, (float) hh, new Color(52, 34, 22))
-                                 : new GradientPaint(0, 0, new Color(62, 54, 110), 0, (float) hh, new Color(34, 28, 66)));
+                                 : new GradientPaint(0, 0, new Color(70, 92, 140), 0, (float) hh, new Color(40, 52, 88)));
             g.fill(card);
 
             // panggung: lantai tema karakter + karakter + jejak hint
@@ -1658,7 +1908,7 @@ public final class MazeApp extends JPanel {
         void load(String name, String source, byte[] fallback) {
             if (source != null && !source.isBlank()) {
                 try (AudioInputStream raw = source.startsWith("http")
-                        ? AudioSystem.getAudioInputStream(new URL(source))
+                        ? AudioSystem.getAudioInputStream(java.net.URI.create(source).toURL())
                         : AudioSystem.getAudioInputStream(new File(source))) {
                     AudioFormat f = raw.getFormat();
                     AudioFormat pcm = new AudioFormat(AudioFormat.Encoding.PCM_SIGNED,
@@ -1974,21 +2224,6 @@ public final class MazeApp extends JPanel {
             return pcm(buf, 9000);
         }
 
-        /** Ledakan: noise rendah yang meredam + dentuman nada turun. */
-        static byte[] boom(int ms) {
-            int n = (int) (22050 * ms / 1000.0);
-            byte[] out = new byte[n * 2];
-            Random rnd = new Random(11);
-            double lp = 0, phase = 0;
-            for (int i = 0; i < n; i++) {
-                double t = (double) i / n;
-                double env = Math.min(1.0, i / 60.0) * Math.pow(1 - t, 2);
-                lp += ((rnd.nextDouble() * 2 - 1) - lp) * 0.12;
-                phase += 2 * Math.PI * (95 - 65 * t) / 22050.0;
-                put(out, i, (lp * 1.9 + Math.sin(phase) * 0.9) * env * 26000);
-            }
-            return out;
-        }
     }
 
     public static void main(String[] args) {
