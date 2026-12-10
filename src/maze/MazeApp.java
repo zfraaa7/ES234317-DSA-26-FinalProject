@@ -33,7 +33,8 @@ import javax.swing.border.EmptyBorder;
  * Waktu tiap level = jumlah langkah tercepat + 1 detik.
  * Mode monster: monster muncul acak lalu mengejar pemain (BFS).
  * Sisa 10 detik terakhir ruangan berkedip merah dan alarm berbunyi.
- * Kalau waktu habis atau tertangkap, ruangan meledak lalu muncul GAME OVER.
+ * Kalau waktu habis atau tertangkap, arena runtuh, karakter jatuh, lalu muncul GAME OVER.
+ * Karakter bisa dipilih: kucing atau tikus (tema dapur, hint berupa jejak keju).
  */
 public final class MazeApp extends JPanel {
     static final Maze DEMO = new Maze("S..#...", ".#.#.#.", "...#.#.", ".#...#E", ".......");
@@ -55,15 +56,21 @@ public final class MazeApp extends JPanel {
     static final String SFX_NEXT    = "";   // saat level baru dimulai
     static final String SFX_TICK    = "";   // beep hitung mundur (10 sampai 4 detik)
     static final String SFX_ALARM   = "";   // beep hitung mundur (3 sampai 0 detik) + monster muncul
-    static final String SFX_BOOM    = "";   // saat ruangan meledak
+    static final String SFX_BOOM    = "";   // saat arena runtuh (gemuruh)
+    static final String SFX_FALL    = "";   // saat karakter jatuh ke jurang
     static final String SFX_OVER    = "";   // saat layar GAME OVER muncul
+
+    // ---- Backsound (diputar berulang / loop) ----
+    static final String MUSIC_GAME  = "";   // musik latar saat bermain
+    static final String MUSIC_OVER  = "";   // musik khusus layar GAME OVER
     // =====================================================================
 
     // ---- Pengaturan permainan ----
     private static final long HINT_PENALTY_MS = 3_000;     // waktu yang dipotong tiap Hint
     private static final long HINT_SHOW_MS = 4_500;        // lama Hint menyala
     private static final int PANIC_SECONDS = 10;           // mulai alarm dan lampu merah
-    private static final long EXPLODE_MS = 2_600;          // lama animasi ledakan
+    private static final long FALL_MS = 3_000;             // lama animasi arena runtuh
+    private static final double HERO_HANG = 0.18;          // karakter "melayang" sebentar sebelum jatuh
 
     private static final int T = 56; // ukuran logis satu tile (papan di-skala otomatis)
 
@@ -83,7 +90,14 @@ public final class MazeApp extends JPanel {
         return Font.SANS_SERIF;
     }
 
-    private enum Phase { TITLE, PLAYING, WON, EXPLODING, GAME_OVER }
+    private enum Phase { TITLE, PLAYING, WON, FALLING, GAME_OVER }
+
+    /** Karakter yang bisa dipilih. Tikus punya tema arena sendiri dan hint berupa keju. */
+    private enum Hero {
+        CAT("KUCING"), MOUSE("TIKUS");
+        final String label;
+        Hero(String label) { this.label = label; }
+    }
 
     private final Maze firstMaze;
     private GameState game;
@@ -113,11 +127,26 @@ public final class MazeApp extends JPanel {
 
     // statistik satu permainan
     private int runMoves, runHints, levelHints;
+    private int targetMoves;   // langkah terpendek dari start ke exit (BFS), dihitung tiap level
 
-    // ledakan
-    private long explodeStart;
-    private final List<double[]> debris = new ArrayList<>();
-    private final List<double[]> blasts = new ArrayList<>();
+    /** Langkah terpendek dari start; 0 kalau exit tidak terjangkau. */
+    private static int shortestFromStart(GameState s) {
+        return Math.max(0, FINDER.path(s.maze(), s.maze().start(), s.maze().exit()).size() - 1);
+    }
+
+    // arena runtuh
+    private long fallStart;
+    private double[][] fallDelay;   // kapan tiap petak mulai jatuh (detik sejak runtuh dimulai)
+    private double[][] fallSpin;    // arah putaran tiap petak saat jatuh
+    private boolean fallSfxDone;    // bunyi "jatuh" karakter sudah diputar
+
+    // karakter
+    private Hero hero = Hero.CAT;
+    private GameButton heroButton, hintButton;
+
+    // musik
+    private boolean musicOn = true;
+    private javax.swing.Timer overMusicDelay;
 
     private final Board board;
     private final Hud hud = new Hud();
@@ -133,6 +162,7 @@ public final class MazeApp extends JPanel {
         this.game = initial;
         this.firstMaze = initial.maze();
         this.totalMs = budgetMs(initial);
+        this.targetMoves = shortestFromStart(initial);
         this.board = new Board(); // dibuat setelah game terisi
         setBorder(new EmptyBorder(14, 14, 14, 14));
 
@@ -145,17 +175,23 @@ public final class MazeApp extends JPanel {
         sfx.load("next", SFX_NEXT, SoundFx.tone(740, 220));
         sfx.load("tick", SFX_TICK, SoundFx.tone(900, 70));
         sfx.load("alarm", SFX_ALARM, SoundFx.tone(1250, 120));
-        sfx.load("boom", SFX_BOOM, SoundFx.boom(1100));
+        sfx.load("boom", SFX_BOOM, SoundFx.rumble(1700));
+        sfx.load("fall", SFX_FALL, SoundFx.fallWhistle(1000));
+        sfx.load("music-game", MUSIC_GAME, SoundFx.gameMusic());
+        sfx.load("music-over", MUSIC_OVER, SoundFx.gameOverMusic());
         sfx.load("over", SFX_OVER, SoundFx.concat(SoundFx.tone(392, 170), SoundFx.tone(330, 170),
                 SoundFx.tone(262, 170), SoundFx.tone(196, 450)));
 
         // ---- kartu tombol: judul / bermain / game over ----
         JPanel titleCard = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 0));
         titleCard.setOpaque(false);
+        heroButton = new GameButton("KARAKTER: KUCING ", new Color(210, 120, 40));
+        heroButton.addActionListener(e -> toggleHero());
         GameButton plain = new GameButton("TANPA MONSTER", new Color(40, 170, 100));
         plain.addActionListener(e -> startGame(false));
         GameButton withMon = new GameButton("DENGAN MONSTER", new Color(170, 60, 190));
         withMon.addActionListener(e -> startGame(true));
+        titleCard.add(heroButton);
         titleCard.add(plain);
         titleCard.add(withMon);
 
@@ -165,9 +201,9 @@ public final class MazeApp extends JPanel {
         direction(playCard, "\u2193", 1, 0, "DOWN", "S");
         direction(playCard, "\u2190", 0, -1, "LEFT", "A");
         direction(playCard, "\u2192", 0, 1, "RIGHT", "D");
-        GameButton ask = new GameButton("HINT  -3s", new Color(200, 140, 30));
-        ask.addActionListener(e -> showHint());
-        playCard.add(ask);
+        hintButton = new GameButton("HINT  -3s", new Color(200, 140, 30));
+        hintButton.addActionListener(e -> showHint());
+        playCard.add(hintButton);
         GameButton reset = new GameButton("Ke Start", new Color(110, 90, 170));
         reset.addActionListener(e -> backToStart());
         playCard.add(reset);
@@ -176,9 +212,12 @@ public final class MazeApp extends JPanel {
         overCard.setOpaque(false);
         GameButton again = new GameButton("COBA LAGI", new Color(40, 170, 100));
         again.addActionListener(e -> startGame(monsterMode));
+        GameButton menu = new GameButton("MENU / GANTI KARAKTER", new Color(70, 90, 150));
+        menu.addActionListener(e -> toTitle());
         GameButton quit = new GameButton("KELUAR", new Color(190, 60, 60));
         quit.addActionListener(e -> System.exit(0));
         overCard.add(again);
+        overCard.add(menu);
         overCard.add(quit);
 
         controls.setOpaque(false);
@@ -206,9 +245,51 @@ public final class MazeApp extends JPanel {
         });
         bindKey("1", "noMonster", () -> { if (phase == Phase.TITLE) startGame(false); });
         bindKey("2", "withMonster", () -> { if (phase == Phase.TITLE) startGame(true); });
+        bindKey("M", "music", () -> toggleMusic());
+        bindKey("C", "hero", () -> { if (phase == Phase.TITLE) toggleHero(); });
 
-        draw("Pilih mode: tanpa monster atau dengan monster.");
+        // di layar judul, gambar karakter bisa diklik untuk memilih
+        board.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override public void mousePressed(java.awt.event.MouseEvent e) {
+                if (phase != Phase.TITLE) return;
+                if (board.catPick.contains(e.getPoint())) setHero(Hero.CAT);
+                else if (board.mousePick.contains(e.getPoint())) setHero(Hero.MOUSE);
+            }
+        });
+
+        draw("Pilih karakter, lalu pilih mode: tanpa monster atau dengan monster.");
         ticker.start();
+        playMusic("music-game");   // backsound sudah jalan sejak layar judul
+    }
+
+    // ------------------------------------------------------------------
+    //  Pilihan karakter
+    // ------------------------------------------------------------------
+    private void toggleHero() {
+        setHero(hero == Hero.CAT ? Hero.MOUSE : Hero.CAT);
+    }
+
+    private void setHero(Hero h) {
+        hero = h;
+        heroButton.setText("KARAKTER: " + h.label);
+        hintButton.setText(h == Hero.MOUSE ? "KEJU  -3s" : "HINT  -3s");
+        sfx.play("move");
+        draw(h == Hero.MOUSE ? "Karakter: Tikus. Arena jadi dapur, hint berupa jejak keju."
+                             : "Karakter: Kucing. Hint berupa jejak kaki kucing.");
+    }
+
+    private void toTitle() {
+        stopAdvance();
+        phase = Phase.TITLE;
+        game = new GameState(firstMaze, FINDER);
+        level = 1;
+        targetMoves = shortestFromStart(game);
+        totalMs = budgetMs(game);
+        monster = null;
+        board.reload();
+        cards.show(controls, "title");
+        playMusic("music-game");
+        draw("Pilih karakter, lalu pilih mode.");
     }
 
     // ------------------------------------------------------------------
@@ -216,10 +297,37 @@ public final class MazeApp extends JPanel {
     // ------------------------------------------------------------------
     private static final class GameButton extends JButton {
         private final Color base;
+        private final Shape arrow;   // != null berarti tombol arah (panah digambar, bukan teks)
 
         GameButton(String text, Color base) {
+            this(text, base, null);
+        }
+
+        /** Tombol arah: panah digambar sebagai bentuk, jadi tidak bergantung pada font. */
+        GameButton(int dr, int dc, Color base) {
+            this("", base, arrowShape(dr, dc));
+            setPreferredSize(new Dimension(60, 44));
+            setToolTipText(dr < 0 ? "Atas" : dr > 0 ? "Bawah" : dc < 0 ? "Kiri" : "Kanan");
+        }
+
+        /** Panah menghadap kanan, lalu diputar sesuai arah (dr, dc). */
+        private static Shape arrowShape(int dr, int dc) {
+            Path2D p = new Path2D.Double();
+            p.moveTo(12, 0);
+            p.lineTo(0, -11);
+            p.lineTo(0, -4.5);
+            p.lineTo(-12, -4.5);
+            p.lineTo(-12, 4.5);
+            p.lineTo(0, 4.5);
+            p.lineTo(0, 11);
+            p.closePath();
+            return AffineTransform.getRotateInstance(Math.atan2(dr, dc)).createTransformedShape(p);
+        }
+
+        private GameButton(String text, Color base, Shape arrow) {
             super(text);
             this.base = base;
+            this.arrow = arrow;
             setContentAreaFilled(false);
             setBorderPainted(false);
             setFocusPainted(false);
@@ -247,7 +355,19 @@ public final class MazeApp extends JPanel {
             g.fillRoundRect(0, off, w - 1, h - 6, 18, 18);
             g.setColor(new Color(255, 255, 255, over ? 130 : 80));
             g.drawRoundRect(0, off, w - 2, h - 7, 18, 18);
-            label(g, getText(), getFont(), Color.WHITE, w / 2.0, off + (h - 6) / 2.0, true);
+            if (arrow != null) {
+                Graphics2D a = (Graphics2D) g.create();
+                a.translate(w / 2.0, off + (h - 6) / 2.0);
+                a.translate(1, 2);
+                a.setColor(new Color(0, 0, 0, 110));   // bayangan
+                a.fill(arrow);
+                a.translate(-1, -2);
+                a.setColor(Color.WHITE);
+                a.fill(arrow);
+                a.dispose();
+            } else {
+                label(g, getText(), getFont(), Color.WHITE, w / 2.0, off + (h - 6) / 2.0, true);
+            }
             g.dispose();
         }
     }
@@ -263,6 +383,10 @@ public final class MazeApp extends JPanel {
         String name = "move" + dr + "," + dc;
         Action action = new AbstractAction(label) {
             public void actionPerformed(ActionEvent event) {
+                if (phase == Phase.TITLE && dc != 0) {   // di judul: kiri = kucing, kanan = tikus
+                    setHero(dc < 0 ? Hero.CAT : Hero.MOUSE);
+                    return;
+                }
                 if (phase != Phase.PLAYING) return;
                 boolean moved = game.move(dr, dc);
                 if (moved) {
@@ -279,7 +403,7 @@ public final class MazeApp extends JPanel {
                 }
             }
         };
-        GameButton b = new GameButton(label, new Color(70, 90, 150));
+        GameButton b = new GameButton(dr, dc, new Color(70, 90, 150));
         b.addActionListener(action);
         bar.add(b);
         for (String key : keys) getInputMap(WHEN_IN_FOCUSED_WINDOW).put(KeyStroke.getKeyStroke(key), name);
@@ -297,6 +421,28 @@ public final class MazeApp extends JPanel {
         runHints = 0;
         game = new GameState(firstMaze, FINDER);
         beginLevel();
+        playMusic("music-game");   // dari judul atau dari GAME OVER: ganti ke musik main
+    }
+
+    // ------------------------------------------------------------------
+    //  Backsound
+    // ------------------------------------------------------------------
+    private void playMusic(String name) {
+        if (overMusicDelay != null) overMusicDelay.stop();
+        if (musicOn) sfx.loop(name);
+    }
+
+    private void toggleMusic() {
+        musicOn = !musicOn;
+        if (!musicOn) {
+            if (overMusicDelay != null) overMusicDelay.stop();
+            sfx.stopLoop();
+            draw("Musik dimatikan (tekan M untuk menyalakan).");
+        } else {
+            if (phase == Phase.GAME_OVER) sfx.loop("music-over");
+            else if (phase != Phase.FALLING) sfx.loop("music-game");
+            draw("Musik dinyalakan.");
+        }
     }
 
     private void loadLevel(int n) {
@@ -314,10 +460,11 @@ public final class MazeApp extends JPanel {
         hint = null;
         hintPath = List.of();
         levelHints = 0;
+        targetMoves = shortestFromStart(game);
         panic = false;
         flashOn = false;
-        debris.clear();
-        blasts.clear();
+        fallDelay = null;
+        fallSpin = null;
         monster = null;
         caughtByMonster = false;
         spawnAt = now + 2000 + rng.nextInt(4000);
@@ -347,7 +494,10 @@ public final class MazeApp extends JPanel {
         panic = false;
         flashOn = false;
         sfx.play("win");
-        draw("KELUAR! Sisa waktu " + clock(frozenLeft) + ". Level berikutnya segera dimulai...");
+        int extra = game.moves() - targetMoves;
+        draw("KELUAR dalam " + game.moves() + " langkah (terpendek " + targetMoves + ")"
+                + (extra <= 0 ? " - sempurna! " : ", lebih " + extra + ". ")
+                + "Level berikutnya segera dimulai...");
         stopAdvance();
         advance = new javax.swing.Timer(2000, e -> loadLevel(level + 1));
         advance.setRepeats(false);
@@ -361,10 +511,13 @@ public final class MazeApp extends JPanel {
     private void showHint() {
         if (phase != Phase.PLAYING) return;
         long now = System.currentTimeMillis();
-        if (hint != null) { draw("Hint masih menyala, ikuti jejak kaki kucing!"); return; }
+        if (hint != null) {
+            draw(hero == Hero.MOUSE ? "Jejak keju masih ada, ikuti kejunya!" : "Hint masih menyala, ikuti jejak kaki kucing!");
+            return;
+        }
         if (deadline - now <= HINT_PENALTY_MS) {
             sfx.play("bump");
-            draw("Sisa waktu kurang dari 3 detik. Hint tidak bisa dipakai!");
+            draw("Sisa waktu kurang dari 3 detik. " + (hero == Hero.MOUSE ? "Keju" : "Hint") + " tidak bisa dipakai!");
             return;
         }
         List<Cell> route = game.route();
@@ -378,25 +531,34 @@ public final class MazeApp extends JPanel {
         runHints++;
         levelHints++;
         sfx.play("hint");
-        draw("Hint menyala 4,5 detik. Waktu dipotong 3 detik!");
+        draw(hero == Hero.MOUSE ? "Jejak keju muncul 4,5 detik. Waktu dipotong 3 detik!"
+                                 : "Hint menyala 4,5 detik. Waktu dipotong 3 detik!");
     }
 
-    private void explode(long now) {
-        phase = Phase.EXPLODING;
-        explodeStart = now;
+    private void collapse(long now) {
+        phase = Phase.FALLING;
+        fallStart = now;
         hint = null;
         panic = false;
         flashOn = false;
-        buildBlast();
+        buildCollapse();
+        sfx.stopLoop();            // musik berhenti, diganti gemuruh arena runtuh
         sfx.play("boom");
-        draw("BOOOM!");
+        draw(caughtByMonster ? "Tertangkap! Lantai di bawahmu runtuh..." : "Waktu habis! Arena runtuh...");
     }
 
     private void gameOver() {
         phase = Phase.GAME_OVER;
         sfx.play("over");
+        // musik GAME OVER mulai setelah jingle "over" selesai
+        if (overMusicDelay != null) overMusicDelay.stop();
+        overMusicDelay = new javax.swing.Timer(1000, e -> {
+            if (phase == Phase.GAME_OVER && musicOn) sfx.loop("music-over");
+        });
+        overMusicDelay.setRepeats(false);
+        overMusicDelay.start();
         cards.show(controls, "over");
-        draw(caughtByMonster ? "Kamu ditangkap monster!" : "Waktu habis! Ruangan meledak.");
+        draw(caughtByMonster ? "Kamu ditangkap monster dan jatuh ke jurang!" : "Waktu habis! Arena runtuh dan kamu jatuh.");
     }
 
     /** Dipanggil tiap 25 ms: menjalankan waktu, alarm, monster, dan animasi. */
@@ -407,7 +569,7 @@ public final class MazeApp extends JPanel {
             if (hint != null && now >= hintUntil) hint = null;   // hint hilang sendiri
             long left = deadline - now;
             if (left <= 0) {
-                explode(now);
+                collapse(now);
             } else {
                 panic = left <= PANIC_SECONDS * 1000L;
                 boolean on = panic && ((left / 250) % 2 == 1);   // kedip tiap 0,25 detik
@@ -415,8 +577,13 @@ public final class MazeApp extends JPanel {
                 flashOn = on;
                 if (monsterMode) updateMonster(now);
             }
-        } else if (phase == Phase.EXPLODING && now - explodeStart >= EXPLODE_MS) {
-            gameOver();
+        } else if (phase == Phase.FALLING) {
+            Cell p = game.player();
+            if (!fallSfxDone && fallTime(now) >= tileDelay(p.row(), p.col()) + HERO_HANG) {
+                fallSfxDone = true;
+                sfx.play("fall");
+            }
+            if (now - fallStart >= FALL_MS) gameOver();
         }
         repaint();
     }
@@ -463,7 +630,7 @@ public final class MazeApp extends JPanel {
 
     private void caught(long now) {
         caughtByMonster = true;
-        explode(now);
+        collapse(now);
         draw("Ditangkap monster!");
     }
 
@@ -489,7 +656,11 @@ public final class MazeApp extends JPanel {
     @Override
     protected void paintComponent(Graphics g0) {
         Graphics2D g = (Graphics2D) g0.create();
-        g.setPaint(new GradientPaint(0, 0, new Color(18, 20, 36), 0, getHeight(), new Color(36, 24, 56)));
+        if (hero == Hero.MOUSE) {   // tema tikus: dapur malam yang hangat
+            g.setPaint(new GradientPaint(0, 0, new Color(38, 26, 18), 0, getHeight(), new Color(64, 40, 24)));
+        } else {
+            g.setPaint(new GradientPaint(0, 0, new Color(18, 20, 36), 0, getHeight(), new Color(36, 24, 56)));
+        }
         g.fillRect(0, 0, getWidth(), getHeight());
         if (panic) {   // seluruh jendela ikut berkedip merah
             g.setColor(flashOn ? new Color(200, 0, 0, 120) : new Color(120, 0, 0, 50));
@@ -499,27 +670,45 @@ public final class MazeApp extends JPanel {
     }
 
     // ------------------------------------------------------------------
-    //  Persiapan ledakan: bola api dan serpihan
+    //  Persiapan arena runtuh
     // ------------------------------------------------------------------
-    private void buildBlast() {
+    /**
+     * Arena runtuh: tiap petak diberi waktu jatuh sendiri-sendiri.
+     * Runtuhan menjalar dari petak tempat karakter berdiri (kalau tertangkap monster)
+     * atau dari pinggir arena (kalau waktu habis), dengan sedikit acak supaya tidak kaku.
+     * Petak karakter selalu runtuh sekitar 0,7 detik, lalu karakternya ikut jatuh.
+     */
+    private void buildCollapse() {
         Maze m = game.maze();
-        double w = m.width() * T, h = m.height() * T;
+        int h = m.height(), w = m.width();
         Random r = new Random();
-        debris.clear();
-        blasts.clear();
-        blasts.add(new double[]{w / 2, h / 2, 0, Math.hypot(w, h) * 0.55});
-        for (int i = 0; i < 7; i++) {
-            blasts.add(new double[]{r.nextDouble() * w, r.nextDouble() * h, r.nextDouble() * 0.5,
-                    60 + r.nextDouble() * 90});
+        fallDelay = new double[h][w];
+        fallSpin = new double[h][w];
+        Cell p = game.player();
+        double maxD = Math.max(1, Math.hypot(h, w));
+        for (int row = 0; row < h; row++) {
+            for (int col = 0; col < w; col++) {
+                double wave;
+                if (caughtByMonster) {
+                    wave = Math.hypot(row - p.row(), col - p.col()) / maxD;            // dari karakter keluar
+                } else {
+                    int edge = Math.min(Math.min(row, h - 1 - row), Math.min(col, w - 1 - col));
+                    wave = edge / (double) Math.max(1, Math.min(h, w) / 2);          // dari pinggir ke dalam
+                }
+                fallDelay[row][col] = 0.35 + wave * 1.1 + r.nextDouble() * 0.35;
+                fallSpin[row][col] = (r.nextDouble() - 0.5) * 2.4;
+            }
         }
-        for (int i = 0; i < 110; i++) {
-            double x = r.nextDouble() * w, y = r.nextDouble() * h;
-            double dx = x - w / 2, dy = y - h / 2;
-            double len = Math.max(1, Math.hypot(dx, dy));
-            double sp = 250 + r.nextDouble() * 750;
-            debris.add(new double[]{x, y, dx / len * sp, dy / len * sp - 250,
-                    5 + r.nextDouble() * 14, r.nextDouble() * 6.28, (r.nextDouble() - 0.5) * 14, r.nextInt(4)});
-        }
+        fallDelay[p.row()][p.col()] = 0.7;   // lantai di bawah karakter
+        fallSfxDone = false;
+    }
+
+    /** Detik sejak runtuh dimulai. */
+    private double fallTime(long now) { return (now - fallStart) / 1000.0; }
+
+    /** Waktu jatuh petak (r, c); karakter/monster di atasnya jatuh sedikit setelahnya. */
+    private double tileDelay(int r, int c) {
+        return fallDelay == null ? Double.MAX_VALUE : fallDelay[r][c];
     }
 
     // ------------------------------------------------------------------
@@ -676,7 +865,7 @@ public final class MazeApp extends JPanel {
             double frac = totalMs <= 0 ? 0 : Math.max(0, Math.min(1, left / (double) totalMs));
             boolean urgent = phase == Phase.PLAYING && left <= PANIC_SECONDS * 1000L;
             boolean low = phase == Phase.PLAYING && left <= 5_000;
-            boolean boom = phase == Phase.EXPLODING || phase == Phase.GAME_OVER;
+            boolean boom = phase == Phase.FALLING || phase == Phase.GAME_OVER;
             Color accent = boom ? new Color(255, 80, 70)
                     : urgent ? (flashOn ? new Color(255, 80, 70) : new Color(190, 40, 40))
                     : low ? new Color(255, 190, 60) : new Color(90, 230, 150);
@@ -709,9 +898,11 @@ public final class MazeApp extends JPanel {
             g.drawRoundRect(bx, by, bw, 12, 12, 12);
 
             // statistik kanan
-            double rx = w - 88;
-            label(g, "LANGKAH  " + game.moves(), sans(14f), new Color(215, 220, 245), rx, 27, false);
-            label(g, "HINT  " + levelHints, sans(14f), new Color(255, 205, 100), rx, 54, false);
+            double rx = w - 100;
+            // langkah / target terpendek; berubah oranye kalau sudah melebihi target (tetap boleh)
+            Color stepColor = game.moves() > targetMoves ? new Color(255, 170, 90) : new Color(215, 220, 245);
+            labelFit(g, "LANGKAH  " + game.moves() + " / " + targetMoves, 14f, stepColor, rx, 27, false, 160);
+            label(g, (hero == Hero.MOUSE ? "KEJU  " : "HINT  ") + levelHints, sans(14f), new Color(255, 205, 100), rx, 54, false);
 
             // tulisan "-3 DETIK" yang melayang saat Hint dipakai
             long age = now - penaltyAt;
@@ -794,13 +985,14 @@ public final class MazeApp extends JPanel {
             double scale = Math.max(0.05, Math.min((getWidth() - 44) / mw, (getHeight() - 44) / mh));
             double offX = (getWidth() - mw * scale) / 2, offY = (getHeight() - mh * scale) / 2;
 
-            // getaran: kuat saat meledak, halus saat lampu merah menyala
+            // getaran: gemuruh saat arena runtuh, halus saat lampu merah menyala
             double shakeX = 0, shakeY = 0;
-            if (phase == Phase.EXPLODING) {
-                double et = (now - explodeStart) / 1000.0;
-                double amp = 16 * Math.max(0, 1 - et / 2.0);
-                shakeX = Math.sin(et * 91) * amp;
-                shakeY = Math.cos(et * 73) * amp;
+            if (phase == Phase.FALLING) {
+                double et = fallTime(now);
+                double k = et < 0.15 ? et / 0.15 : Math.max(0, 1 - (et - 0.15) / 1.8);
+                double amp = 3.5 * k;
+                shakeX = Math.sin(et * 55) * amp;
+                shakeY = Math.cos(et * 43) * amp * 0.7;
             } else if (panic && flashOn) {
                 shakeX = Math.sin(time * 80) * 1.5;
                 shakeY = Math.cos(time * 70) * 1.5;
@@ -818,51 +1010,154 @@ public final class MazeApp extends JPanel {
 
         private void drawRoom(Graphics2D w, Maze maze, long now, double time) {
             double mw = maze.width() * T, mh = maze.height() * T;
+            boolean mouseTheme = hero == Hero.MOUSE;
             // bingkai ruangan
             w.setColor(new Color(0, 0, 0, 120));
             w.fill(new RoundRectangle2D.Double(-6, 4, mw + 12, mh + 14, 28, 28));
-            w.setColor(new Color(78, 66, 112));
+            w.setColor(mouseTheme ? new Color(120, 82, 50) : new Color(78, 66, 112));
             w.fill(new RoundRectangle2D.Double(-12, -12, mw + 24, mh + 24, 26, 26));
-            w.setColor(new Color(30, 26, 48));
+            w.setColor(mouseTheme ? new Color(44, 30, 20) : new Color(30, 26, 48));
             w.fill(new RoundRectangle2D.Double(-6, -6, mw + 12, mh + 12, 10, 10));
 
+            boolean falling = (phase == Phase.FALLING || phase == Phase.GAME_OVER) && fallDelay != null;
+            double ft = falling ? fallTime(now) : -1;
             double bumpT = bumpAt < 0 ? 1 : (now - bumpAt) / 260.0;
+
+            if (falling) {   // jurang gelap yang terlihat setelah lantai runtuh
+                w.setPaint(new RadialGradientPaint(new Point2D.Double(mw / 2, mh / 2), (float) Math.hypot(mw, mh) / 2,
+                        new float[]{0f, 1f}, new Color[]{new Color(4, 3, 8), new Color(22, 18, 30)}));
+                w.fill(new Rectangle2D.Double(0, 0, mw, mh));
+
+                // 1) petak yang sudah jatuh: yang jatuh duluan berada paling dalam, digambar paling dulu
+                List<Cell> gone = new ArrayList<>();
+                for (int r = 0; r < maze.height(); r++)
+                    for (int c = 0; c < maze.width(); c++)
+                        if (ft >= fallDelay[r][c]) gone.add(new Cell(r, c));
+                gone.sort((p1, p2) -> Double.compare(fallDelay[p1.row()][p1.col()], fallDelay[p2.row()][p2.col()]));
+                for (Cell p : gone) {
+                    double f = ft - fallDelay[p.row()][p.col()];
+                    Graphics2D t = (Graphics2D) w.create();
+                    if (fallTransform(t, p.col() * T, p.row() * T, f, fallSpin[p.row()][p.col()])) {
+                        drawTile(t, maze, p, 0, 0, time);
+                        t.setColor(new Color(0, 0, 0, al(Math.min(230, f * 260))));   // makin gelap = makin dalam
+                        t.fillRect(0, 0, T, T);
+                    }
+                    t.dispose();
+                }
+
+                // 2) karakter dan monster yang ikut jatuh
+                if (monster != null) {
+                    double f = ft - fallDelay[monster.row()][monster.col()] - HERO_HANG;
+                    if (f >= 0) fallingSprite(w, mx, my, f, -2.0, false, time, now);
+                }
+                Cell pl = game.player();
+                double hf = ft - fallDelay[pl.row()][pl.col()] - HERO_HANG;
+                if (hf >= 0) fallingSprite(w, px, py, hf, faceX * 3.0, true, time, now);
+            }
+
+            // 3) petak yang masih berdiri (retak dan bergetar sebelum jatuh)
             for (int r = 0; r < maze.height(); r++) {
                 for (int c = 0; c < maze.width(); c++) {
                     Cell p = new Cell(r, c);
                     int x = c * T, y = r * T;
-                    if (!maze.open(p)) {
-                        wall(w, x, y, r, c);
-                        if (bumpT < 1 && p.equals(bumpCell)) {   // tembok berkedip merah
-                            w.setColor(new Color(255, 70, 70, al(150 * (1 - bumpT))));
-                            w.fillRect(x, y, T, T);
-                        }
-                        continue;
+                    double q = 0;
+                    if (falling) {
+                        double d = fallDelay[r][c];
+                        if (ft >= d) continue;
+                        q = Math.max(0, Math.min(1, (ft - (d - 0.5)) / 0.5));   // retakan makin jelas
                     }
-                    floor(w, x, y, r, c);
-                    if (p.equals(maze.start())) startPad(w, x, y);
-                    if (p.equals(maze.exit())) door(w, x, y, game.won(), time);
+                    double tremble = q * Math.sin(ft * 70 + r * 3 + c * 5) * 1.8;
+                    Graphics2D t = (Graphics2D) w.create();
+                    t.translate(x + tremble, y + q * q * 2);
+                    drawTile(t, maze, p, 0, 0, time);
+                    if (q > 0) cracks(t, r, c, q);
+                    if (!falling && bumpT < 1 && p.equals(bumpCell)) {   // tembok berkedip merah
+                        t.setColor(new Color(255, 70, 70, al(150 * (1 - bumpT))));
+                        t.fillRect(0, 0, T, T);
+                    }
+                    t.dispose();
                 }
             }
 
             if (hint != null && phase == Phase.PLAYING) hintFx(w, hintPath, now);
 
-            double et = (now - explodeStart) / 1000.0;
-            boolean blownAway = (phase == Phase.EXPLODING || phase == Phase.GAME_OVER) && et > 0.1;
-            if (!blownAway) {
-                if (monster != null) monsterFx(w, mx, my, time, now);
-                cat(w, px, py, time, bumpT);
+            // 4) karakter dan monster yang masih berdiri
+            Cell pl = game.player();
+            boolean heroDown = falling && ft >= fallDelay[pl.row()][pl.col()] + HERO_HANG;
+            if (monster != null) {
+                boolean monDown = falling && ft >= fallDelay[monster.row()][monster.col()] + HERO_HANG;
+                if (!monDown) monsterFx(w, mx, my, time, now);
             }
-            if (phase == Phase.EXPLODING || phase == Phase.GAME_OVER) explosionFx(w, maze, et);
+            if (!heroDown) {
+                boolean hanging = falling && ft >= fallDelay[pl.row()][pl.col()];
+                heroSprite(w, px, py - (hanging ? 6 : 0), time, bumpT);   // melompat kaget sebelum jatuh
+            }
+        }
+
+        /** Mengatur transform untuk benda yang jatuh ke jurang: mengecil, berputar, sedikit turun. */
+        private boolean fallTransform(Graphics2D g, double x, double y, double f, double spin) {
+            double s = 1 / (1 + f * f * 6.0);
+            if (s < 0.04) return false;
+            g.translate(x + T / 2.0, y + T / 2.0 + f * f * 50);
+            g.rotate(spin * f);
+            g.scale(s, s);
+            g.translate(-T / 2.0, -T / 2.0);
+            return true;
+        }
+
+        /** Karakter/monster yang jatuh: pakai transform jatuh dan memudar. */
+        private void fallingSprite(Graphics2D w, double x, double y, double f, double spin,
+                                   boolean isHero, double time, long now) {
+            Graphics2D t = (Graphics2D) w.create();
+            if (fallTransform(t, x, y, f, spin)) {
+                t.setComposite(AlphaComposite.SrcOver.derive((float) Math.max(0, 1 - f * 0.8)));
+                if (isHero) heroSprite(t, 0, 0, time, 1);
+                else monsterFx(t, 0, 0, time, now);
+            }
+            t.dispose();
+        }
+
+        /** Satu petak di (x, y): tembok atau lantai, plus alas start dan pintu exit. */
+        private void drawTile(Graphics2D g, Maze maze, Cell p, int x, int y, double time) {
+            int r = p.row(), c = p.col();
+            if (!maze.open(p)) {
+                wall(g, x, y, r, c);
+                return;
+            }
+            floor(g, x, y, r, c);
+            if (p.equals(maze.start())) startPad(g, x, y);
+            if (p.equals(maze.exit())) door(g, x, y, game.won(), time);
+        }
+
+        /** Retakan di petak (koordinat lokal 0..T), q = 0..1 seberapa parah. */
+        private void cracks(Graphics2D g, int r, int c, double q) {
+            Random rr = new Random(r * 131L + c * 17L);
+            double sx = T * (0.3 + rr.nextDouble() * 0.4), sy = T * (0.3 + rr.nextDouble() * 0.4);
+            g.setColor(new Color(20, 14, 12, al(220 * q)));
+            g.setStroke(new BasicStroke(1.8f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            for (int k = 0; k < 4; k++) {
+                double a = rr.nextDouble() * Math.PI * 2, len = T * (0.25 + rr.nextDouble() * 0.35) * q;
+                double mxk = sx + Math.cos(a) * len * 0.5 + (rr.nextDouble() - 0.5) * 6;
+                double myk = sy + Math.sin(a) * len * 0.5 + (rr.nextDouble() - 0.5) * 6;
+                g.draw(new Line2D.Double(sx, sy, mxk, myk));
+                g.draw(new Line2D.Double(mxk, myk, sx + Math.cos(a) * len, sy + Math.sin(a) * len));
+            }
+        }
+
+        private void heroSprite(Graphics2D g, double x, double y, double time, double bumpT) {
+            if (hero == Hero.MOUSE) mouse(g, x, y, time, bumpT);
+            else cat(g, x, y, time, bumpT);
         }
 
         private void floor(Graphics2D g, int x, int y, int r, int c) {
+            if (hero == Hero.MOUSE) { kitchenFloor(g, x, y, r, c); return; }
             g.setColor((r + c) % 2 == 0 ? new Color(214, 236, 222) : new Color(198, 224, 208));
             g.fillRect(x, y, T, T);
         }
 
         /** Tembok bata: warna, susunan bata, lumut, dan retakan berbeda tiap blok. */
         private void wall(Graphics2D g, int x, int y, int r, int c) {
+            if (hero == Hero.MOUSE) { stoneWall(g, x, y, r, c); return; }
             int h = Math.floorMod(r * 31 + c * 17 + r * c * 7, 4);
             Color[] tones = {
                 new Color(120, 82, 78), new Color(132, 90, 84),
@@ -900,6 +1195,7 @@ public final class MazeApp extends JPanel {
         }
 
         private void startPad(Graphics2D g, int x, int y) {
+            if (hero == Hero.MOUSE) { rug(g, x, y); return; }
             g.setColor(new Color(90, 140, 220, 120));
             g.fillOval(x + 8, y + 12, T - 16, T - 24);
             g.setColor(new Color(60, 100, 190));
@@ -909,6 +1205,7 @@ public final class MazeApp extends JPanel {
 
         /** Pintu exit: bercahaya hijau supaya mudah dicari, terbuka terang saat menang. */
         private void door(Graphics2D g, int x, int y, boolean open, double time) {
+            if (hero == Hero.MOUSE) { mouseHole(g, x, y, open, time); return; }
             if (open) {
                 g.setColor(new Color(255, 230, 120, al(90 + 60 * Math.sin(time * 6))));
                 g.fillOval(x - 2, y - 2, T + 4, T + 4);
@@ -937,6 +1234,7 @@ public final class MazeApp extends JPanel {
 
         /** Jejak kaki kucing di sepanjang rute terpendek, muncul berurutan. */
         private void hintFx(Graphics2D g, List<Cell> path, long now) {
+            if (hero == Hero.MOUSE) { cheeseTrail(g, path, now); return; }
             long age = now - hintStart, remain = hintUntil - now;
             double fade = Math.max(0, Math.min(1, Math.min(age / 250.0, remain / 500.0)));
             for (int i = 1; i < path.size(); i++) {
@@ -955,6 +1253,174 @@ public final class MazeApp extends JPanel {
                 for (double[] t : toes) g.fill(new Ellipse2D.Double(t[0] - 3.2, t[1] - 3.2, 6.4, 6.4));
                 g.setTransform(old);
             }
+        }
+
+        // ==============================================================
+        //  Tema TIKUS: dapur (lantai kayu, tembok batu, lubang tikus, jejak keju)
+        // ==============================================================
+        private void kitchenFloor(Graphics2D g, int x, int y, int r, int c) {
+            Color[] wood = {new Color(214, 170, 118), new Color(204, 160, 108), new Color(222, 180, 128)};
+            int ph = T / 3;
+            for (int i = 0; i < 3; i++) {                          // tiga papan kayu per petak
+                g.setColor(wood[Math.floorMod(r * 7 + c * 3 + i, 3)]);
+                g.fillRect(x, y + i * ph, T, ph + (i == 2 ? T - 3 * ph : 0));
+            }
+            g.setColor(new Color(150, 105, 62));
+            g.setStroke(new BasicStroke(1f));
+            for (int i = 1; i < 3; i++) g.drawLine(x, y + i * ph, x + T, y + i * ph);
+            int seam = Math.floorMod(r * 13 + c * 7, 3);
+            g.drawLine(x + 10 + seam * 14, y, x + 10 + seam * 14, y + ph);
+            g.drawLine(x + 40 - seam * 9, y + ph, x + 40 - seam * 9, y + 2 * ph);
+            g.setColor(new Color(170, 120, 75, 120));             // serat kayu
+            g.drawLine(x + 6, y + ph / 2 + 2, x + 22, y + ph / 2);
+            g.drawLine(x + 30, y + ph + ph / 2, x + 50, y + ph + ph / 2 + 2);
+        }
+
+        private void stoneWall(Graphics2D g, int x, int y, int r, int c) {
+            int h = Math.floorMod(r * 31 + c * 17 + r * c * 7, 4);
+            Color[] tones = {new Color(132, 128, 124), new Color(120, 118, 116),
+                             new Color(140, 134, 126), new Color(126, 122, 120)};
+            g.setColor(new Color(78, 74, 72));                     // nat
+            g.fillRect(x, y, T, T);
+            int half = T / 2;
+            int[][] blocks = {{0, 0, half, half}, {half, 0, half, half}, {0, half, half, half}, {half, half, half, half}};
+            for (int i = 0; i < 4; i++) {
+                int[] b = blocks[i];
+                g.setColor(tones[(h + i) % 4]);
+                g.fill(new RoundRectangle2D.Double(x + b[0] + 2, y + b[1] + 2, b[2] - 4, b[3] - 4, 9, 9));
+                g.setColor(new Color(255, 255, 255, 45));
+                g.fill(new RoundRectangle2D.Double(x + b[0] + 4, y + b[1] + 3, b[2] - 10, 4, 4, 4));
+            }
+            g.setColor(new Color(0, 0, 0, 55));
+            g.fillRect(x, y + T - 4, T, 4);
+        }
+
+        private void rug(Graphics2D g, int x, int y) {
+            g.setColor(new Color(190, 60, 60));
+            g.fill(new Ellipse2D.Double(x + 6, y + 12, T - 12, T - 24));
+            g.setColor(new Color(245, 225, 200));
+            g.setStroke(new BasicStroke(2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND, 1f, new float[]{4f, 4f}, 0f));
+            g.draw(new Ellipse2D.Double(x + 10, y + 16, T - 20, T - 32));
+            g.setStroke(new BasicStroke(1f));
+        }
+
+        /** Exit versi tikus: lubang tikus di dinding batu kecil, bercahaya. */
+        private void mouseHole(Graphics2D g, int x, int y, boolean open, double time) {
+            Color glow = open ? new Color(255, 230, 120, al(100 + 60 * Math.sin(time * 6)))
+                              : new Color(255, 200, 90, al(60 + 40 * Math.sin(time * 3)));
+            g.setColor(glow);
+            g.fillOval(x - 4, y - 4, T + 8, T + 8);
+            g.setColor(new Color(120, 116, 112));                  // gundukan batu
+            g.fill(new RoundRectangle2D.Double(x + 4, y + 6, T - 8, T - 8, 26, 26));
+            g.setColor(new Color(150, 146, 140));
+            g.fill(new RoundRectangle2D.Double(x + 7, y + 8, T - 14, 8, 8, 8));
+            Path2D hole = new Path2D.Double();                    // lengkungan lubang
+            hole.moveTo(x + 15, y + T - 4);
+            hole.lineTo(x + 15, y + 30);
+            hole.curveTo(x + 15, y + 14, x + T - 15, y + 14, x + T - 15, y + 30);
+            hole.lineTo(x + T - 15, y + T - 4);
+            hole.closePath();
+            g.setColor(open ? new Color(255, 236, 160) : new Color(25, 16, 12));
+            g.fill(hole);
+        }
+
+        /** Hint versi tikus: potongan keju di sepanjang rute terpendek, muncul berurutan. */
+        private void cheeseTrail(Graphics2D g, List<Cell> path, long now) {
+            long age = now - hintStart, remain = hintUntil - now;
+            double fade = Math.max(0, Math.min(1, Math.min(age / 250.0, remain / 500.0)));
+            for (int i = 1; i < path.size(); i++) {
+                Cell b = path.get(i);
+                double pop = Math.max(0, Math.min(1, (age - i * 40) / 200.0));
+                if (pop <= 0) continue;
+                AffineTransform old = g.getTransform();
+                g.translate(b.col() * T + T / 2.0, b.row() * T + T / 2.0 + Math.sin(now / 180.0 + i) * 1.5);
+                g.scale(pop, pop);
+                cheese(g, 1.0, fade);
+                g.setTransform(old);
+            }
+        }
+
+        /** Potongan keju segitiga dengan lubang, digambar di sekitar (0, 0). */
+        private void cheese(Graphics2D g, double size, double alpha) {
+            AffineTransform old = g.getTransform();
+            g.scale(size, size);
+            Path2D w = new Path2D.Double();
+            w.moveTo(-13, 8);
+            w.lineTo(13, 8);
+            w.lineTo(13, -4);
+            w.lineTo(-13, -10);
+            w.closePath();
+            g.setColor(new Color(0, 0, 0, al(60 * alpha)));
+            g.translate(1.5, 2);
+            g.fill(w);
+            g.translate(-1.5, -2);
+            g.setColor(new Color(255, 206, 60, al(245 * alpha)));
+            g.fill(w);
+            g.setColor(new Color(255, 230, 130, al(245 * alpha)));   // sisi atas lebih terang
+            Path2D top = new Path2D.Double();
+            top.moveTo(-13, -10);
+            top.lineTo(13, -4);
+            top.lineTo(13, -1);
+            top.lineTo(-13, -7);
+            top.closePath();
+            g.fill(top);
+            g.setColor(new Color(214, 150, 30, al(245 * alpha)));
+            g.fill(new Ellipse2D.Double(-8, -2, 6, 5));
+            g.fill(new Ellipse2D.Double(3, 1, 5, 4));
+            g.fill(new Ellipse2D.Double(-1, -5, 3.5, 3));
+            g.setColor(new Color(190, 130, 20, al(245 * alpha)));
+            g.setStroke(new BasicStroke(1.2f));
+            g.draw(w);
+            g.setTransform(old);
+        }
+
+        /** Karakter tikus abu-abu (tampak samping), menghadap faceX. */
+        private void mouse(Graphics2D g, double x, double y, double time, double bumpT) {
+            double bob = Math.sin(time * 7) * 1.5;
+            double moving = Math.abs(game.player().col() * T - px) + Math.abs(game.player().row() * T - py);
+            if (moving > 1) bob = -Math.abs(Math.sin(time * 22)) * 4;
+            double recoilX = 0, recoilY = 0;
+            if (bumpT < 1) {
+                double o = Math.sin(Math.PI * bumpT) * 10;
+                recoilX = bumpDc * o;
+                recoilY = bumpDr * o;
+            }
+            double cx = x + T / 2.0 + recoilX, cy = y + T / 2.0 + 4 + bob + recoilY;
+            AffineTransform old = g.getTransform();
+            g.translate(cx, cy);
+            g.scale(faceX, 1);                                    // balik arah sesuai hadap
+            Color fur = new Color(158, 158, 170), dark = new Color(118, 118, 132), pink = new Color(240, 150, 170);
+
+            g.setColor(new Color(0, 0, 0, 50));                   // bayangan
+            g.fill(new Ellipse2D.Double(-15, 10, 30, 7));
+            g.setColor(pink);                                     // ekor
+            g.setStroke(new BasicStroke(2.6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            Path2D tail = new Path2D.Double();
+            tail.moveTo(-12, 6);
+            tail.curveTo(-24, 8, -22, -8, -28 + Math.sin(time * 5) * 2, -10);
+            g.draw(tail);
+            g.setColor(fur);                                      // badan
+            g.fill(new Ellipse2D.Double(-15, -6, 26, 18));
+            g.setColor(dark);                                     // kaki
+            g.fill(new Ellipse2D.Double(-10, 8, 7, 5));
+            g.fill(new Ellipse2D.Double(2, 8, 7, 5));
+            g.setColor(fur);                                      // kepala + moncong
+            g.fill(new Ellipse2D.Double(1, -13, 18, 16));
+            g.fillPolygon(new int[]{14, 24, 14}, new int[]{-9, -2, 2}, 3);
+            g.setColor(dark);                                     // telinga
+            g.fill(new Ellipse2D.Double(-1, -24, 14, 14));
+            g.setColor(pink);
+            g.fill(new Ellipse2D.Double(2, -21, 8, 8));
+            g.fill(new Ellipse2D.Double(21, -5, 5, 5));            // hidung
+            g.setColor(Color.BLACK);                              // mata
+            g.fill(new Ellipse2D.Double(11, -9, 4.5, 4.5));
+            g.setColor(Color.WHITE);
+            g.fill(new Ellipse2D.Double(12.5, -8.5, 1.6, 1.6));
+            g.setColor(new Color(60, 60, 70, 170));               // kumis
+            g.setStroke(new BasicStroke(0.9f));
+            g.draw(new Line2D.Double(18, -2, 30, -6));
+            g.draw(new Line2D.Double(18, -1, 30, 1));
+            g.setTransform(old);
         }
 
         /** Monster ungu bertanduk dengan mata merah. */
@@ -980,51 +1446,7 @@ public final class MazeApp extends JPanel {
             g.setTransform(old);
         }
 
-        /** Bola api, gelombang kejut, dan serpihan saat ruangan meledak. */
-        private void explosionFx(Graphics2D g, Maze maze, double t) {
-            double w = maze.width() * T, h = maze.height() * T;
-
-            for (double[] b : blasts) {
-                double lt = t - b[2];
-                if (lt <= 0) continue;
-                double p = Math.min(1, lt / 1.0);
-                double r = b[3] * (1 - (1 - p) * (1 - p));
-                double fade = 1 - p * p;
-                if (r < 2 || fade <= 0.01) continue;
-                g.setPaint(new RadialGradientPaint(new Point2D.Float((float) b[0], (float) b[1]), (float) r,
-                        new float[]{0f, 0.35f, 0.7f, 1f},
-                        new Color[]{new Color(255, 255, 230, al(255 * fade)),
-                                    new Color(255, 200, 60, al(235 * fade)),
-                                    new Color(235, 80, 20, al(170 * fade)),
-                                    new Color(120, 20, 10, 0)}));
-                g.fill(new Ellipse2D.Double(b[0] - r, b[1] - r, r * 2, r * 2));
-            }
-
-            double sp = Math.min(1, t / 1.1);
-            if (sp < 1) {
-                double r = sp * Math.hypot(w, h) * 0.7;
-                g.setStroke(new BasicStroke((float) (4 + 12 * (1 - sp))));
-                g.setColor(new Color(255, 240, 200, al(220 * (1 - sp))));
-                g.draw(new Ellipse2D.Double(w / 2 - r, h / 2 - r, 2 * r, 2 * r));
-            }
-
-            Color[] cols = {new Color(120, 82, 78), new Color(90, 60, 60),
-                            new Color(255, 150, 40), new Color(40, 30, 30)};
-            for (double[] d : debris) {
-                double fade = t < 1.6 ? 1 : Math.max(0, 1 - (t - 1.6) / 0.9);
-                if (fade <= 0) continue;
-                double qx = d[0] + d[2] * t, qy = d[1] + d[3] * t + 520 * t * t;
-                Color c = cols[(int) d[7]];
-                AffineTransform old = g.getTransform();
-                g.translate(qx, qy);
-                g.rotate(d[5] + d[6] * t);
-                g.setColor(new Color(c.getRed(), c.getGreen(), c.getBlue(), al(255 * fade)));
-                g.fill(new Rectangle2D.Double(-d[4] / 2, -d[4] / 2, d[4], d[4]));
-                g.setTransform(old);
-            }
-        }
-
-        /** Lapisan layar penuh: lampu merah, kilat ledakan, judul, game over. */
+        /** Lapisan layar penuh: lampu merah, judul + pilih karakter, game over. */
         private void overlays(Graphics2D g, long now, double time) {
             int W = getWidth(), H = getHeight();
 
@@ -1060,16 +1482,13 @@ public final class MazeApp extends JPanel {
                 label(g, "KELUAR!", sans(big), new Color(120, 255, 170), W / 2.0, H * 0.42, true);
                 label(g, "Sisa waktu " + clock(frozenLeft), sans(big * 0.38f),
                         new Color(235, 255, 240), W / 2.0, H * 0.58, true);
+                labelFit(g, game.moves() + " langkah  |  terpendek " + targetMoves, big * 0.28f,
+                        new Color(255, 214, 90), W / 2.0, H * 0.68, true, W * 0.9);
             }
 
-            if (phase == Phase.EXPLODING || phase == Phase.GAME_OVER) {
-                double et = (now - explodeStart) / 1000.0;
-                double flash = Math.max(0, 1 - et / 0.4);
-                if (flash > 0) {
-                    g.setColor(new Color(255, 255, 255, al(255 * flash)));
-                    g.fillRect(0, 0, W, H);
-                }
-                double dark = phase == Phase.GAME_OVER ? 1 : Math.max(0, Math.min(1, (et - 1.2) / 1.2));
+            if (phase == Phase.FALLING || phase == Phase.GAME_OVER) {
+                double et = (now - fallStart) / 1000.0;   // layar meredup pelan setelah semuanya jatuh
+                double dark = phase == Phase.GAME_OVER ? 1 : Math.max(0, Math.min(1, (et - 2.0) / 1.0));
                 g.setColor(new Color(0, 0, 0, al(190 * dark)));
                 g.fillRect(0, 0, W, H);
             }
@@ -1077,10 +1496,12 @@ public final class MazeApp extends JPanel {
             if (phase == Phase.GAME_OVER) {
                 float big = Math.min(W / 7f, H / 4.5f);
                 title(g, "GAME OVER", big, W / 2.0, H * 0.32, W * 0.85);
-                labelFit(g, caughtByMonster ? "Monster menangkapmu sebelum sempat keluar!"
-                                : "Ruangan meledak sebelum kamu sempat keluar!", Math.max(14f, big * 0.3f),
+                String who = hero == Hero.MOUSE ? "Si tikus" : "Si kucing";
+                labelFit(g, caughtByMonster ? "Monster menangkapmu, lantainya runtuh!"
+                                : "Arena runtuh! " + who + " jatuh ke jurang.", Math.max(14f, big * 0.3f),
                         new Color(255, 225, 220), W / 2.0, H * 0.48, true, W * 0.92);
-                labelFit(g, "Sampai level " + level + "   |   " + runMoves + " langkah   |   " + runHints + " hint",
+                labelFit(g, "Sampai level " + level + "   |   " + runMoves + " langkah   |   " + runHints
+                        + (hero == Hero.MOUSE ? " keju" : " hint"),
                         Math.max(13f, big * 0.26f), new Color(200, 205, 230), W / 2.0, H * 0.58, true, W * 0.92);
                 label(g, "Mau coba lagi?", sans(big * 0.5f),
                         new Color(255, 214, 90, al(190 + 65 * Math.sin(time * 4))), W / 2.0, H * 0.76, true);
@@ -1089,18 +1510,57 @@ public final class MazeApp extends JPanel {
             if (phase == Phase.TITLE) {
                 g.setColor(new Color(8, 8, 20, 215));
                 g.fillRect(0, 0, W, H);
-                float big = Math.min(W / 6f, H / 3.5f);
-                title(g, "MAZE ESCAPE", big, W / 2.0, H * 0.28, W * 0.85);
-                labelFit(g, "Kabur sebelum waktu habis!", Math.max(16f, big * 0.3f),
-                        new Color(235, 235, 250), W / 2.0, H * 0.46, true, W * 0.9);
-                float small = Math.max(13f, big * 0.2f);
-                labelFit(g, "Panah / WASD jalan    H hint    R ke start", small,
-                        new Color(190, 200, 230), W / 2.0, H * 0.60, false, W * 0.9);
-                labelFit(g, "Waktu = langkah tercepat + 1 detik", small,
-                        new Color(255, 205, 100), W / 2.0, H * 0.68, false, W * 0.9);
-                label(g, "Pilih mode di bawah  (1 / 2)", sans(Math.max(15f, big * 0.24f)),
-                        new Color(120, 240, 160, al(150 + 105 * Math.sin(time * 4))), W / 2.0, H * 0.86, true);
+                float big = Math.min(W / 6.5f, H / 4.2f);
+                title(g, "MAZE ESCAPE", big, W / 2.0, H * 0.14, W * 0.85);
+                labelFit(g, "Kabur sebelum waktu habis!", Math.max(15f, big * 0.27f),
+                        new Color(235, 235, 250), W / 2.0, H * 0.27, true, W * 0.9);
+
+                // dua kartu karakter yang bisa diklik
+                double cw = Math.min(W * 0.26, H * 0.36), chh = cw * 1.05;
+                double gap = cw * 0.18, top = H * 0.35;
+                double lx = W / 2.0 - gap / 2 - cw, rxp = W / 2.0 + gap / 2;
+                catPick.setRect(lx, top, cw, chh);
+                mousePick.setRect(rxp, top, cw, chh);
+                pickCard(g, catPick, Hero.CAT, time);
+                pickCard(g, mousePick, Hero.MOUSE, time);
+
+                float small = Math.max(12f, big * 0.17f);
+                labelFit(g, "Klik karakter / panah kiri-kanan / C untuk ganti karakter", small,
+                        new Color(255, 205, 100), W / 2.0, top + chh + H * 0.05, false, W * 0.92);
+                labelFit(g, "Main: Panah / WASD jalan   H " + (hero == Hero.MOUSE ? "keju" : "hint")
+                                + "   R ke start   M musik", small,
+                        new Color(190, 200, 230), W / 2.0, top + chh + H * 0.11, false, W * 0.92);
+                label(g, "Pilih mode di bawah  (1 / 2)", sans(Math.max(14f, big * 0.21f)),
+                        new Color(120, 240, 160, al(150 + 105 * Math.sin(time * 4))), W / 2.0, H * 0.94, true);
             }
+        }
+
+        final Rectangle2D catPick = new Rectangle2D.Double(), mousePick = new Rectangle2D.Double();
+
+        /** Kartu pilihan karakter di layar judul; yang terpilih diberi bingkai emas. */
+        private void pickCard(Graphics2D g, Rectangle2D box, Hero h, double time) {
+            boolean on = hero == h;
+            RoundRectangle2D card = new RoundRectangle2D.Double(box.getX(), box.getY(), box.getWidth(), box.getHeight(), 22, 22);
+            g.setColor(on ? new Color(60, 48, 24, 235) : new Color(28, 30, 48, 220));
+            g.fill(card);
+            g.setStroke(new BasicStroke(on ? 4f : 2f));
+            g.setColor(on ? new Color(255, 200, 70) : new Color(90, 96, 130));
+            g.draw(card);
+            double k = box.getWidth() / (T * 1.25);
+            AffineTransform old = g.getTransform();
+            g.translate(box.getCenterX(), box.getY() + box.getHeight() * 0.42 + (on ? Math.sin(time * 5) * 3 : 0));
+            g.scale(k, k);
+            if (h == Hero.MOUSE) {
+                mouse(g, -T / 2.0, -T / 2.0, time, 1);
+                g.translate(T * 0.42, T * 0.28);
+                cheese(g, 0.55, 1);
+            } else {
+                cat(g, -T / 2.0, -T / 2.0, time, 1);
+            }
+            g.setTransform(old);
+            label(g, h.label, sans((float) Math.max(13, box.getWidth() * 0.13)),
+                    on ? new Color(255, 214, 90) : new Color(170, 175, 200),
+                    box.getCenterX(), box.getMaxY() - box.getHeight() * 0.13, true);
         }
 
         /** Karakter kucing: melompat kecil saat berjalan, terpental saat nabrak. */
@@ -1186,6 +1646,51 @@ public final class MazeApp extends JPanel {
             formats.put(name, PCM);
         }
 
+        // ---- backsound: satu musik berulang dalam satu waktu ----
+        private volatile int loopGen;     // naik setiap kali musik diganti/dihentikan
+        private volatile String looping;  // nama musik yang sedang diputar
+
+        /** Memutar musik berulang-ulang sampai stopLoop() atau loop() dengan musik lain. */
+        void loop(String name) {
+            if (name.equals(looping)) return;
+            stopLoop();
+            byte[] d = data.get(name);
+            AudioFormat f = formats.get(name);
+            if (d == null || f == null) return;
+            final int my = ++loopGen;
+            looping = name;
+            Thread t = new Thread(() -> {
+                int frame = f.getFrameSize();
+                int chunk = Math.max(frame, (int) (f.getFrameRate() * 0.05) * frame);   // potongan 50 ms
+                int len = d.length - d.length % frame;
+                try (SourceDataLine line = AudioSystem.getSourceDataLine(f)) {
+                    line.open(f, chunk * 6);   // buffer kecil supaya musik cepat berhenti saat diganti
+                    line.start();
+                    int pos = 0;
+                    while (loopGen == my && len > 0) {
+                        int n = Math.min(chunk, len - pos);
+                        line.write(d, pos, n);
+                        pos += n;
+                        if (pos >= len) pos = 0;
+                    }
+                    line.stop();
+                    line.flush();
+                } catch (Exception ex) {
+                    if (!warned) {
+                        warned = true;
+                        System.err.println("[Audio] Gagal memutar musik: " + ex);
+                    }
+                }
+            }, "music-" + name);
+            t.setDaemon(true);
+            t.start();
+        }
+
+        void stopLoop() {
+            loopGen++;
+            looping = null;
+        }
+
         void play(String name) {
             byte[] d = data.get(name);
             AudioFormat f = formats.get(name);
@@ -1261,6 +1766,180 @@ public final class MazeApp extends JPanel {
                 put(out, i, s * 24000 * fade);
             }
             return out;
+        }
+
+        // ---- Musik bawaan (dibuat lewat kode, tidak perlu file) ----
+        private static final int SR = 22050;
+
+        private static double hz(int midi) { return 440.0 * Math.pow(2, (midi - 69) / 12.0); }
+
+        /** Mengubah buffer double (-1..1) jadi PCM 16-bit. */
+        private static byte[] pcm(double[] buf, double gain) {
+            byte[] out = new byte[buf.length * 2];
+            for (int i = 0; i < buf.length; i++) put(out, i, buf[i] * gain);
+            return out;
+        }
+
+        /** Menambahkan satu nada ke buffer. wave: 0 = sinus lembut, 1 = segitiga. */
+        private static void note(double[] buf, double start, double dur, double freq, double vol,
+                                 int wave, double attack, double decay) {
+            int s = (int) (start * SR), n = (int) (dur * SR);
+            double ph = 0, step = 2 * Math.PI * freq / SR;
+            for (int i = 0; i < n && s + i < buf.length; i++) {
+                double t = (double) i / SR;
+                double env = Math.min(1, t / attack) * Math.exp(-t * decay);
+                double rel = Math.min(1, (n - i) / (SR * 0.03));            // ujung nada tidak "klik"
+                double x = wave == 1 ? (2 / Math.PI) * Math.asin(Math.sin(ph))
+                                     : Math.sin(ph) + 0.25 * Math.sin(2 * ph);
+                buf[s + i] += x * vol * env * rel;
+                ph += step;
+            }
+        }
+
+        /** Nada "kotak" lembut (harmonik ganjil) untuk melodi utama. */
+        private static void lead(double[] buf, double start, double dur, double freq, double vol) {
+            int st = (int) (start * SR), n = (int) (dur * SR);
+            double ph = 0, step = 2 * Math.PI * freq / SR;
+            for (int i = 0; i < n && st + i < buf.length; i++) {
+                double t = (double) i / SR;
+                double env = Math.min(1, t / 0.008) * (0.55 + 0.45 * Math.exp(-t * 5));
+                double rel = Math.min(1, (n - i) / (SR * 0.025));
+                double vib = t > 0.15 ? Math.sin(t * 2 * Math.PI * 5.5) * 0.004 : 0;   // vibrato kecil
+                double x = Math.sin(ph) + Math.sin(3 * ph) / 3 * 0.6 + Math.sin(5 * ph) / 5 * 0.3;
+                buf[st + i] += x * vol * env * rel;
+                ph += step * (1 + vib);
+            }
+        }
+
+        /** Kick drum: sinus yang nadanya turun cepat. */
+        private static void kick(double[] buf, double start, double vol) {
+            int st = (int) (start * SR), n = (int) (0.18 * SR);
+            double ph = 0;
+            for (int i = 0; i < n && st + i < buf.length; i++) {
+                double t = (double) i / SR;
+                ph += 2 * Math.PI * (45 + 90 * Math.exp(-t * 30)) / SR;
+                buf[st + i] += Math.sin(ph) * vol * Math.exp(-t * 16);
+            }
+        }
+
+        /** Noise pendek (snare / hi-hat). */
+        private static void noise(double[] buf, double start, double dur, double vol, double decay, Random rnd) {
+            int st = (int) (start * SR), n = (int) (dur * SR);
+            double prev = 0;
+            for (int i = 0; i < n && st + i < buf.length; i++) {
+                double w = rnd.nextDouble() * 2 - 1, hp = w - prev;
+                prev = w;
+                buf[st + i] += hp * vol * Math.exp(-(double) i / SR * decay);
+            }
+        }
+
+        /**
+         * Musik main: petualangan ceria-tegang, 126 BPM, 8 bar (~15 detik) lalu berulang.
+         * Am - F - C - G - Am - F - G - E: bas, arpeggio, melodi utama, kick, snare, hi-hat.
+         */
+        static byte[] gameMusic() {
+            double beat = 60.0 / 126, bar = beat * 4, e8 = beat / 2;
+            int[][] chords = {{57, 60, 64}, {53, 57, 60}, {48, 52, 55}, {55, 59, 62},
+                              {57, 60, 64}, {53, 57, 60}, {55, 59, 62}, {52, 56, 59}};
+            int[] bass = {45, 41, 48, 43, 45, 41, 43, 40};
+            int[][] mel = {                                        // -1 = diam, 8 not per bar
+                {76, -1, 72, 74, 76, -1, 79, 76}, {77, -1, 76, 74, 72, -1, 69, -1},
+                {72, -1, 74, 76, 79, -1, 76, 74}, {74, -1, 71, 72, 74, -1, -1, -1},
+                {76, -1, 72, 74, 76, -1, 81, 79}, {77, -1, 76, 77, 79, -1, 77, 76},
+                {74, -1, 76, 74, 71, -1, 67, 71}, {68, -1, 71, -1, 76, -1, -1, -1}};
+            int[] arp = {0, 1, 2, 1, 0, 1, 2, 1};
+            double[] buf = new double[(int) (bar * chords.length * SR)];
+            Random rnd = new Random(5);
+            for (int b = 0; b < chords.length; b++) {
+                double t0 = b * bar;
+                for (int e = 0; e < 8; e++) {                      // bas: delapan not, oktaf bergantian
+                    int m = bass[b] + (e % 2 == 1 ? 12 : 0);
+                    note(buf, t0 + e * e8, e8 * 0.95, hz(m), 0.32, 0, 0.005, 6.0);
+                }
+                for (int e = 0; e < 8; e++) {                      // arpeggio lembut di belakang
+                    note(buf, t0 + e * e8, e8, hz(chords[b][arp[e]] + 12), 0.10, 1, 0.004, 8.0);
+                }
+                for (int e = 0; e < 8; e++) {                      // melodi; not ditahan sampai not berikutnya
+                    int m = mel[b][e];
+                    if (m < 0) continue;
+                    int len = 1;
+                    while (e + len < 8 && mel[b][e + len] < 0) len++;
+                    lead(buf, t0 + e * e8, e8 * len * 0.95, hz(m), 0.16);
+                }
+                kick(buf, t0, 0.55);
+                kick(buf, t0 + 2 * beat, 0.55);
+                if (b % 2 == 1) kick(buf, t0 + 3.5 * beat, 0.35);
+                noise(buf, t0 + beat, 0.15, 0.16, 25, rnd);          // snare ketukan 2 dan 4
+                noise(buf, t0 + 3 * beat, 0.15, 0.16, 25, rnd);
+                for (int e = 0; e < 8; e++) noise(buf, t0 + e * e8, 0.04, e % 2 == 1 ? 0.06 : 0.035, 90, rnd);
+            }
+            return pcm(buf, 9000);
+        }
+
+        /**
+         * Musik GAME OVER: lambat dan sendu. Am - F - Dm - E, tiap akor 3 detik (12 detik lalu berulang).
+         * Pad lembut yang masuk-keluar pelan + melodi lonceng yang turun.
+         */
+        static byte[] gameOverMusic() {
+            double len = 3.0;
+            int[][] chords = {{57, 60, 64}, {53, 57, 60}, {50, 53, 57}, {52, 56, 59}};
+            int[][] melody = {{76, 72}, {72, 69}, {69, 65}, {68, 64}};
+            double[] buf = new double[(int) (len * chords.length * SR)];
+            for (int b = 0; b < chords.length; b++) {
+                double t0 = b * len;
+                int s = (int) (t0 * SR), n = (int) (len * SR);
+                for (int m : chords[b]) {
+                    for (double detune : new double[]{-0.6, 0.6}) {          // dua suara sedikit fals = hangat
+                        double f = hz(m) + detune, ph = 0, step = 2 * Math.PI * f / SR;
+                        for (int i = 0; i < n; i++) {
+                            double t = (double) i / SR;
+                            double env = Math.min(1, t / 0.8) * Math.min(1, (len - t) / 0.9);
+                            buf[s + i] += (Math.sin(ph) + 0.2 * Math.sin(2 * ph)) * 0.09 * env;
+                            ph += step;
+                        }
+                    }
+                }
+                note(buf, t0 + 0.2, 1.4, hz(chords[b][0] - 12), 0.35, 0, 0.05, 1.2);   // bas pelan
+                note(buf, t0 + 0.3, 1.4, hz(melody[b][0]), 0.28, 0, 0.004, 1.8);       // lonceng
+                note(buf, t0 + 1.8, 1.15, hz(melody[b][1]), 0.24, 0, 0.004, 2.0);
+            }
+            return pcm(buf, 10000);
+        }
+
+        /** Gemuruh arena runtuh: retakan tajam di awal, lalu gemuruh rendah dan batu berjatuhan. */
+        static byte[] rumble(int ms) {
+            int n = (int) (SR * ms / 1000.0);
+            double[] buf = new double[n];
+            Random rnd = new Random(21);
+            double lp = 0, lp2 = 0;
+            for (int i = 0; i < n; i++) {
+                double t = (double) i / n, sec = (double) i / SR;
+                double env = Math.min(1, sec / 0.05) * Math.pow(1 - t, 1.5);
+                double w = rnd.nextDouble() * 2 - 1;
+                lp += (w - lp) * 0.04;                             // gemuruh sangat rendah
+                lp2 += (w - lp2) * 0.25;
+                double crack = sec < 0.12 ? (w - lp2) * Math.exp(-sec * 30) * 1.4 : 0;   // "krak!"
+                buf[i] = lp * 5.0 * env + crack + Math.sin(2 * Math.PI * 38 * sec) * 0.25 * env;
+            }
+            for (int k = 0; k < 9; k++) {                          // batu-batu jatuh berderak
+                double at = 0.25 + rnd.nextDouble() * (ms / 1000.0 - 0.6);
+                noise(buf, at, 0.08, 0.35 * (1 - at / (ms / 1000.0)), 45, rnd);
+            }
+            return pcm(buf, 15000);
+        }
+
+        /** Siulan jatuh ala kartun: nada turun panjang yang makin pelan. */
+        static byte[] fallWhistle(int ms) {
+            int n = (int) (SR * ms / 1000.0);
+            double[] buf = new double[n];
+            double ph = 0;
+            for (int i = 0; i < n; i++) {
+                double t = (double) i / n;
+                ph += 2 * Math.PI * (1100 * Math.pow(0.22, t)) / SR;
+                double env = Math.min(1, i / (SR * 0.02)) * (1 - t) * (1 - t * 0.3);
+                buf[i] = (Math.sin(ph) + 0.15 * Math.sin(2 * ph)) * env;
+            }
+            return pcm(buf, 9000);
         }
 
         /** Ledakan: noise rendah yang meredam + dentuman nada turun. */
