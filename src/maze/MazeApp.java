@@ -19,17 +19,21 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import javax.sound.sampled.*;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 
 /**
  * Maze Escape (versi escape room): keluar dari ruangan sebelum waktu habis.
+ * Waktu tiap level = jumlah langkah tercepat + 1 detik.
+ * Mode monster: monster muncul acak lalu mengejar pemain (BFS).
  * Sisa 10 detik terakhir ruangan berkedip merah dan alarm berbunyi.
- * Kalau waktu habis, ruangan meledak lalu muncul GAME OVER.
+ * Kalau waktu habis atau tertangkap, ruangan meledak lalu muncul GAME OVER.
  */
 public final class MazeApp extends JPanel {
     static final Maze DEMO = new Maze("S..#...", ".#.#.#.", "...#.#.", ".#...#E", ".......");
@@ -50,21 +54,34 @@ public final class MazeApp extends JPanel {
     static final String SFX_RESTART = "";   // saat kembali ke start
     static final String SFX_NEXT    = "";   // saat level baru dimulai
     static final String SFX_TICK    = "";   // beep hitung mundur (10 sampai 4 detik)
-    static final String SFX_ALARM   = "";   // beep hitung mundur (3 sampai 0 detik)
+    static final String SFX_ALARM   = "";   // beep hitung mundur (3 sampai 0 detik) + monster muncul
     static final String SFX_BOOM    = "";   // saat ruangan meledak
     static final String SFX_OVER    = "";   // saat layar GAME OVER muncul
     // =====================================================================
 
     // ---- Pengaturan permainan ----
-    private static final int BASE_SECONDS = 60;            // waktu level 1
-    private static final int EXTRA_SECONDS_PER_LEVEL = 20; // tambahan waktu tiap naik level
-    private static final int MAX_SECONDS = 180;            // batas waktu paling lama
-    private static final long HINT_PENALTY_MS = 30_000;    // waktu yang dipotong tiap Hint
+    private static final long HINT_PENALTY_MS = 3_000;     // waktu yang dipotong tiap Hint
     private static final long HINT_SHOW_MS = 4_500;        // lama Hint menyala
     private static final int PANIC_SECONDS = 10;           // mulai alarm dan lampu merah
     private static final long EXPLODE_MS = 2_600;          // lama animasi ledakan
 
     private static final int T = 56; // ukuran logis satu tile (papan di-skala otomatis)
+
+    /** Waktu = langkah tercepat + 1 detik (route.size() = langkah + 1). */
+    private static long budgetMs(GameState s) { return Math.max(5, s.route().size()) * 1000L; }
+
+    // ---- Font: pakai yang pertama tersedia di sistem ----
+    private static final String FONT = pick("Baloo 2", "Fredoka", "Comic Sans MS", "Trebuchet MS", "Segoe UI", "Verdana");
+    private static final String MONO = pick("Consolas", "Menlo", "DejaVu Sans Mono", Font.MONOSPACED);
+    private static final String DISPLAY = pick("Fredoka One", "Baloo 2", "Bungee", "Luckiest Guy", "Chewy",
+            "Segoe UI Black", "Trebuchet MS", "Verdana");
+
+    private static String pick(String... names) {
+        Set<String> have = new HashSet<>(Arrays.asList(
+                GraphicsEnvironment.getLocalGraphicsEnvironment().getAvailableFontFamilyNames()));
+        for (String n : names) if (have.contains(n)) return n;
+        return Font.SANS_SERIF;
+    }
 
     private enum Phase { TITLE, PLAYING, WON, EXPLODING, GAME_OVER }
 
@@ -82,9 +99,17 @@ public final class MazeApp extends JPanel {
     private boolean flashOn;    // fase lampu merah sedang menyala
 
     // hint
-    private Cell hint;
+    private Cell hint;                         // != null berarti hint sedang aktif
+    private List<Cell> hintPath = List.of();   // seluruh rute yang ditampilkan
     private long hintStart, hintUntil;
     private long penaltyAt = -10_000;
+
+    // monster
+    private boolean monsterMode, caughtByMonster;
+    private Cell monster;
+    private double mx, my;
+    private long spawnAt, nextMonsterMove, monsterBorn;
+    private final Random rng = new Random();
 
     // statistik satu permainan
     private int runMoves, runHints, levelHints;
@@ -107,7 +132,7 @@ public final class MazeApp extends JPanel {
         super(new BorderLayout(10, 10));
         this.game = initial;
         this.firstMaze = initial.maze();
-        this.totalMs = secondsFor(1) * 1000L;
+        this.totalMs = budgetMs(initial);
         this.board = new Board(); // dibuat setelah game terisi
         setBorder(new EmptyBorder(14, 14, 14, 14));
 
@@ -125,11 +150,14 @@ public final class MazeApp extends JPanel {
                 SoundFx.tone(262, 170), SoundFx.tone(196, 450)));
 
         // ---- kartu tombol: judul / bermain / game over ----
-        JPanel titleCard = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 0));
+        JPanel titleCard = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 0));
         titleCard.setOpaque(false);
-        GameButton go = new GameButton("MULAI", new Color(40, 170, 100));
-        go.addActionListener(e -> startGame());
-        titleCard.add(go);
+        GameButton plain = new GameButton("TANPA MONSTER", new Color(40, 170, 100));
+        plain.addActionListener(e -> startGame(false));
+        GameButton withMon = new GameButton("DENGAN MONSTER", new Color(170, 60, 190));
+        withMon.addActionListener(e -> startGame(true));
+        titleCard.add(plain);
+        titleCard.add(withMon);
 
         JPanel playCard = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 0));
         playCard.setOpaque(false);
@@ -137,7 +165,7 @@ public final class MazeApp extends JPanel {
         direction(playCard, "\u2193", 1, 0, "DOWN", "S");
         direction(playCard, "\u2190", 0, -1, "LEFT", "A");
         direction(playCard, "\u2192", 0, 1, "RIGHT", "D");
-        GameButton ask = new GameButton("HINT  -30s", new Color(200, 140, 30));
+        GameButton ask = new GameButton("HINT  -3s", new Color(200, 140, 30));
         ask.addActionListener(e -> showHint());
         playCard.add(ask);
         GameButton reset = new GameButton("Ke Start", new Color(110, 90, 170));
@@ -147,7 +175,7 @@ public final class MazeApp extends JPanel {
         JPanel overCard = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 0));
         overCard.setOpaque(false);
         GameButton again = new GameButton("COBA LAGI", new Color(40, 170, 100));
-        again.addActionListener(e -> startGame());
+        again.addActionListener(e -> startGame(monsterMode));
         GameButton quit = new GameButton("KELUAR", new Color(190, 60, 60));
         quit.addActionListener(e -> System.exit(0));
         overCard.add(again);
@@ -160,7 +188,7 @@ public final class MazeApp extends JPanel {
         cards.show(controls, "title");
 
         message.setForeground(new Color(235, 235, 245));
-        message.setFont(message.getFont().deriveFont(Font.BOLD, 14f));
+        message.setFont(sans(14f));
         JPanel footer = new JPanel(new BorderLayout(0, 8));
         footer.setOpaque(false);
         footer.add(message, BorderLayout.NORTH);
@@ -174,10 +202,12 @@ public final class MazeApp extends JPanel {
         bindKey("H", "hint", () -> showHint());
         bindKey("R", "toStart", () -> backToStart());
         bindKey("ENTER", "primary", () -> {
-            if (phase == Phase.TITLE || phase == Phase.GAME_OVER) startGame();
+            if (phase == Phase.TITLE || phase == Phase.GAME_OVER) startGame(monsterMode);
         });
+        bindKey("1", "noMonster", () -> { if (phase == Phase.TITLE) startGame(false); });
+        bindKey("2", "withMonster", () -> { if (phase == Phase.TITLE) startGame(true); });
 
-        draw("Selamat datang! Tekan MULAI atau ENTER.");
+        draw("Pilih mode: tanpa monster atau dengan monster.");
         ticker.start();
     }
 
@@ -195,7 +225,7 @@ public final class MazeApp extends JPanel {
             setFocusPainted(false);
             setFocusable(false); // supaya tombol panah keyboard tidak "tertahan" di tombol
             setForeground(Color.WHITE);
-            setFont(getFont().deriveFont(Font.BOLD, 15f));
+            setFont(sans(15f));
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             int w = getFontMetrics(getFont()).stringWidth(text) + 36;
             setPreferredSize(new Dimension(Math.max(52, w), 44));
@@ -240,6 +270,7 @@ public final class MazeApp extends JPanel {
                     hint = null;
                     board.face(dc);
                     if (game.won()) win();
+                    else if (monster != null && monster.equals(game.player())) caught(System.currentTimeMillis());
                     else { sfx.play("move"); draw("Terus cari pintu keluar!"); }
                 } else {
                     board.bump(dr, dc);
@@ -258,12 +289,9 @@ public final class MazeApp extends JPanel {
     // ------------------------------------------------------------------
     //  Alur permainan
     // ------------------------------------------------------------------
-    private static int secondsFor(int level) {
-        return Math.min(MAX_SECONDS, BASE_SECONDS + EXTRA_SECONDS_PER_LEVEL * (level - 1));
-    }
-
-    private void startGame() {
+    private void startGame(boolean withMonster) {
         stopAdvance();
+        monsterMode = withMonster;
         level = 1;
         runMoves = 0;
         runHints = 0;
@@ -280,21 +308,25 @@ public final class MazeApp extends JPanel {
 
     private void beginLevel() {
         long now = System.currentTimeMillis();
-        totalMs = secondsFor(level) * 1000L;
+        totalMs = budgetMs(game);
         deadline = now + totalMs;
         levelStartAt = now;
         hint = null;
+        hintPath = List.of();
         levelHints = 0;
         panic = false;
         flashOn = false;
         debris.clear();
         blasts.clear();
+        monster = null;
+        caughtByMonster = false;
+        spawnAt = now + 2000 + rng.nextInt(4000);
         phase = Phase.PLAYING;
         board.reload();
         sfx.play("next");
         cards.show(controls, "play");
         draw(level == 1 ? "Cari pintu exit sebelum waktu habis!"
-                : "Level " + level + "! Maze baru, waktu " + secondsFor(level) + " detik.");
+                : "Level " + level + "! Maze baru, waktu " + totalMs / 1000 + " detik.");
     }
 
     private void backToStart() {
@@ -302,6 +334,7 @@ public final class MazeApp extends JPanel {
         game.reset();
         hint = null;
         board.snap();
+        if (monster != null && monster.equals(game.player())) { caught(System.currentTimeMillis()); return; }
         sfx.play("restart");
         draw("Kembali ke start. Waktu tetap berjalan!");
     }
@@ -310,6 +343,7 @@ public final class MazeApp extends JPanel {
         phase = Phase.WON;
         frozenLeft = Math.max(0, deadline - System.currentTimeMillis());
         hint = null;
+        monster = null;
         panic = false;
         flashOn = false;
         sfx.play("win");
@@ -327,23 +361,24 @@ public final class MazeApp extends JPanel {
     private void showHint() {
         if (phase != Phase.PLAYING) return;
         long now = System.currentTimeMillis();
-        if (hint != null) { draw("Hint masih menyala, lihat petak yang bersinar!"); return; }
+        if (hint != null) { draw("Hint masih menyala, ikuti jejak kaki kucing!"); return; }
         if (deadline - now <= HINT_PENALTY_MS) {
             sfx.play("bump");
-            draw("Sisa waktu kurang dari 30 detik. Hint tidak bisa dipakai!");
+            draw("Sisa waktu kurang dari 3 detik. Hint tidak bisa dipakai!");
             return;
         }
         List<Cell> route = game.route();
-        if (route.size() <= 1) { draw("No route to the exit."); return; }
+        if (route.size() <= 1) { draw("Exit tidak terjangkau!"); return; }
         hint = route.get(1);
+        hintPath = route;
         hintStart = now;
         hintUntil = now + HINT_SHOW_MS;
-        deadline -= HINT_PENALTY_MS;      // setiap Hint memotong 30 detik
+        deadline -= HINT_PENALTY_MS;      // setiap Hint memotong 3 detik
         penaltyAt = now;
         runHints++;
         levelHints++;
         sfx.play("hint");
-        draw("Hint menyala 4,5 detik. Waktu dipotong 30 detik!");
+        draw("Hint menyala 4,5 detik. Waktu dipotong 3 detik!");
     }
 
     private void explode(long now) {
@@ -361,10 +396,10 @@ public final class MazeApp extends JPanel {
         phase = Phase.GAME_OVER;
         sfx.play("over");
         cards.show(controls, "over");
-        draw("Waktu habis! Ruangan meledak.");
+        draw(caughtByMonster ? "Kamu ditangkap monster!" : "Waktu habis! Ruangan meledak.");
     }
 
-    /** Dipanggil tiap 25 ms: menjalankan waktu, alarm, dan animasi. */
+    /** Dipanggil tiap 25 ms: menjalankan waktu, alarm, monster, dan animasi. */
     private void tick() {
         long now = System.currentTimeMillis();
         board.step();
@@ -378,11 +413,58 @@ public final class MazeApp extends JPanel {
                 boolean on = panic && ((left / 250) % 2 == 1);   // kedip tiap 0,25 detik
                 if (on && !flashOn) sfx.play(left <= 3000 ? "alarm" : "tick");
                 flashOn = on;
+                if (monsterMode) updateMonster(now);
             }
         } else if (phase == Phase.EXPLODING && now - explodeStart >= EXPLODE_MS) {
             gameOver();
         }
         repaint();
+    }
+
+    // ------------------------------------------------------------------
+    //  Monster
+    // ------------------------------------------------------------------
+    private long monsterStepMs() { return Math.max(650, 1300 - 60L * (level - 1)); }
+
+    private void updateMonster(long now) {
+        if (monster == null) {
+            if (now >= spawnAt) spawnMonster(now);
+            return;
+        }
+        if (now < nextMonsterMove) return;
+        nextMonsterMove = now + monsterStepMs();
+        List<Cell> r = FINDER.path(game.maze(), monster, game.player());
+        if (r.size() > 1) monster = r.get(1);
+        if (monster.equals(game.player())) caught(now);
+    }
+
+    private void spawnMonster(long now) {
+        Maze m = game.maze();
+        Cell p = game.player();
+        List<Cell> far = new ArrayList<>(), any = new ArrayList<>();
+        for (int r = 0; r < m.height(); r++) {
+            for (int c = 0; c < m.width(); c++) {
+                Cell q = new Cell(r, c);
+                if (!m.open(q) || q.equals(p) || q.equals(m.exit())) continue;
+                any.add(q);
+                if (Math.abs(r - p.row()) + Math.abs(c - p.col()) >= 4) far.add(q);
+            }
+        }
+        List<Cell> pool = far.isEmpty() ? any : far;
+        if (pool.isEmpty()) return;
+        monster = pool.get(rng.nextInt(pool.size()));
+        mx = monster.col() * T;
+        my = monster.row() * T;
+        monsterBorn = now;
+        nextMonsterMove = now + 900;
+        sfx.play("alarm");
+        draw("Monster muncul! Lari!");
+    }
+
+    private void caught(long now) {
+        caughtByMonster = true;
+        explode(now);
+        draw("Ditangkap monster!");
     }
 
     private long timeLeftMs() {
@@ -520,9 +602,11 @@ public final class MazeApp extends JPanel {
     // ------------------------------------------------------------------
     private static int al(double v) { return (int) Math.max(0, Math.min(255, v)); }
 
-    private static Font sans(float size) { return new Font(Font.SANS_SERIF, Font.BOLD, 12).deriveFont(size); }
+    private static Font sans(float size) { return new Font(FONT, Font.BOLD, 12).deriveFont(size); }
 
-    private static Font mono(float size) { return new Font(Font.MONOSPACED, Font.BOLD, 12).deriveFont(size); }
+    private static Font mono(float size) { return new Font(MONO, Font.BOLD, 12).deriveFont(size); }
+
+    private static Font display(float size) { return new Font(DISPLAY, Font.BOLD, 12).deriveFont(size); }
 
     /** Teks rata tengah di (cx, cy), opsional dengan bayangan. */
     private static void label(Graphics2D g, String s, Font f, Color c, double cx, double cy, boolean shadow) {
@@ -546,6 +630,32 @@ public final class MazeApp extends JPanel {
         label(g, s, sans(fs), c, cx, cy, shadow);
     }
 
+    /** Judul bergaya game: isi emas, garis tepi gelap. */
+    private static void title(Graphics2D g, String s, float size, double cx, double cy, double maxW) {
+        float fs = size;
+        Shape sh;
+        Rectangle2D b;
+        while (true) {
+            sh = display(fs).createGlyphVector(g.getFontRenderContext(), s).getOutline();
+            b = sh.getBounds2D();
+            if (b.getWidth() <= maxW || fs <= 12f) break;
+            fs -= 2f;
+        }
+        AffineTransform old = g.getTransform();
+        g.translate(cx - b.getCenterX(), cy - b.getCenterY());
+        g.setStroke(new BasicStroke(Math.max(3f, fs * 0.14f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g.setColor(new Color(0, 0, 0, 120));
+        g.translate(0, fs * 0.08);
+        g.draw(sh);
+        g.translate(0, -fs * 0.08);
+        g.setColor(new Color(90, 45, 10));
+        g.draw(sh);
+        g.setPaint(new GradientPaint(0, (float) b.getMinY(), new Color(255, 236, 130),
+                0, (float) b.getMaxY(), new Color(255, 160, 40)));
+        g.fill(sh);
+        g.setTransform(old);
+    }
+
     // ------------------------------------------------------------------
     //  Panel atas (HUD): level, timer, bar waktu, langkah, hint
     // ------------------------------------------------------------------
@@ -565,7 +675,7 @@ public final class MazeApp extends JPanel {
             long left = timeLeftMs();
             double frac = totalMs <= 0 ? 0 : Math.max(0, Math.min(1, left / (double) totalMs));
             boolean urgent = phase == Phase.PLAYING && left <= PANIC_SECONDS * 1000L;
-            boolean low = phase == Phase.PLAYING && left <= 30_000;
+            boolean low = phase == Phase.PLAYING && left <= 5_000;
             boolean boom = phase == Phase.EXPLODING || phase == Phase.GAME_OVER;
             Color accent = boom ? new Color(255, 80, 70)
                     : urgent ? (flashOn ? new Color(255, 80, 70) : new Color(190, 40, 40))
@@ -603,11 +713,11 @@ public final class MazeApp extends JPanel {
             label(g, "LANGKAH  " + game.moves(), sans(14f), new Color(215, 220, 245), rx, 27, false);
             label(g, "HINT  " + levelHints, sans(14f), new Color(255, 205, 100), rx, 54, false);
 
-            // tulisan "-30 DETIK" yang melayang saat Hint dipakai
+            // tulisan "-3 DETIK" yang melayang saat Hint dipakai
             long age = now - penaltyAt;
             if (age >= 0 && age < 1500) {
                 double p = age / 1500.0;
-                label(g, "-30 DETIK", sans(18f), new Color(255, 90, 80, al(255 * (1 - p))),
+                label(g, "-3 DETIK", sans(18f), new Color(255, 90, 80, al(255 * (1 - p))),
                         w / 2.0 + 150, 28 - p * 14, true);
             }
             g.dispose();
@@ -646,13 +756,17 @@ public final class MazeApp extends JPanel {
             py = game.player().row() * T;
         }
 
-        /** Gerak halus kucing menuju petaknya. */
+        /** Gerak halus kucing dan monster menuju petaknya. */
         void step() {
             double tx = game.player().col() * T, ty = game.player().row() * T;
             px += (tx - px) * 0.35;
             py += (ty - py) * 0.35;
             if (Math.abs(tx - px) < 0.5) px = tx;
             if (Math.abs(ty - py) < 0.5) py = ty;
+            if (monster != null) {
+                mx += (monster.col() * T - mx) * 0.2;
+                my += (monster.row() * T - my) * 0.2;
+            }
         }
 
         void face(int dc) { if (dc != 0) faceX = dc; }
@@ -731,11 +845,14 @@ public final class MazeApp extends JPanel {
                 }
             }
 
-            if (hint != null && phase == Phase.PLAYING) hintFx(w, hint, game.player(), now);
+            if (hint != null && phase == Phase.PLAYING) hintFx(w, hintPath, now);
 
             double et = (now - explodeStart) / 1000.0;
             boolean blownAway = (phase == Phase.EXPLODING || phase == Phase.GAME_OVER) && et > 0.1;
-            if (!blownAway) cat(w, px, py, time, bumpT);
+            if (!blownAway) {
+                if (monster != null) monsterFx(w, mx, my, time, now);
+                cat(w, px, py, time, bumpT);
+            }
             if (phase == Phase.EXPLODING || phase == Phase.GAME_OVER) explosionFx(w, maze, et);
         }
 
@@ -818,74 +935,49 @@ public final class MazeApp extends JPanel {
             }
         }
 
-        /**
-         * Efek Hint: petak berikutnya bersinar emas, ada gelombang, panah arah,
-         * kilauan, dan lingkaran hitung mundur 4,5 detik. Memudar masuk dan keluar.
-         */
-        private void hintFx(Graphics2D g, Cell target, Cell from, long now) {
+        /** Jejak kaki kucing di sepanjang rute terpendek, muncul berurutan. */
+        private void hintFx(Graphics2D g, List<Cell> path, long now) {
             long age = now - hintStart, remain = hintUntil - now;
             double fade = Math.max(0, Math.min(1, Math.min(age / 250.0, remain / 500.0)));
-            double time = now / 1000.0;
-            int x = target.col() * T, y = target.row() * T;
-            double cx = x + T / 2.0, cy = y + T / 2.0;
-
-            // cahaya
-            float rad = (float) (T * 0.95 + 4 * Math.sin(time * 6));
-            g.setPaint(new RadialGradientPaint(new Point2D.Float((float) cx, (float) cy), rad,
-                    new float[]{0f, 0.5f, 1f},
-                    new Color[]{new Color(255, 235, 120, al(210 * fade)),
-                                new Color(255, 190, 40, al(110 * fade)),
-                                new Color(255, 160, 0, 0)}));
-            g.fill(new Ellipse2D.Double(cx - rad, cy - rad, rad * 2, rad * 2));
-
-            // sorotan petak
-            g.setColor(new Color(255, 214, 70, al(120 * fade)));
-            g.fillRoundRect(x + 4, y + 4, T - 8, T - 8, 14, 14);
-
-            // gelombang yang membesar
-            g.setStroke(new BasicStroke(3f));
-            for (int i = 0; i < 2; i++) {
-                double p = (time * 0.9 + i * 0.5) % 1.0;
-                double r = 8 + p * T * 0.75;
-                g.setColor(new Color(255, 230, 120, al(200 * (1 - p) * fade)));
-                g.draw(new Ellipse2D.Double(cx - r, cy - r, r * 2, r * 2));
+            for (int i = 1; i < path.size(); i++) {
+                Cell a = path.get(i - 1), b = path.get(i);
+                double pop = Math.max(0, Math.min(1, (age - i * 40) / 200.0));
+                if (pop <= 0) continue;
+                double ang = Math.atan2(b.row() - a.row(), b.col() - a.col());
+                AffineTransform old = g.getTransform();
+                g.translate(b.col() * T + T / 2.0, b.row() * T + T / 2.0);
+                g.rotate(ang);
+                g.translate(0, (i % 2 == 0 ? 1 : -1) * 6);   // kiri-kanan bergantian
+                g.scale(pop, pop);
+                g.setColor(new Color(150, 85, 50, al(235 * fade)));
+                g.fill(new Ellipse2D.Double(-10, -7, 15, 14));                 // telapak
+                double[][] toes = {{8, -8}, {12, -3}, {12, 3}, {8, 8}};
+                for (double[] t : toes) g.fill(new Ellipse2D.Double(t[0] - 3.2, t[1] - 3.2, 6.4, 6.4));
+                g.setTransform(old);
             }
+        }
 
-            // kilauan yang mengorbit
-            for (int i = 0; i < 4; i++) {
-                double a = time * 2.2 + i * Math.PI / 2;
-                double sx = cx + Math.cos(a) * T * 0.42, sy = cy + Math.sin(a) * T * 0.42;
-                double s = 3 + 2 * Math.sin(time * 9 + i);
-                g.setColor(new Color(255, 255, 220, al(240 * fade)));
-                g.fill(new Ellipse2D.Double(sx - s, sy - s, s * 2, s * 2));
-            }
-
-            // panah arah dari posisi kucing ke petak hint
-            double ang = Math.atan2(target.row() - from.row(), target.col() - from.col());
+        /** Monster ungu bertanduk dengan mata merah. */
+        private void monsterFx(Graphics2D g, double x, double y, double time, long now) {
+            double pop = Math.min(1, (now - monsterBorn) / 400.0);
             AffineTransform old = g.getTransform();
-            g.translate(cx, cy + Math.sin(time * 8) * 2);
-            g.rotate(ang);
-            Path2D arrow = new Path2D.Double();
-            arrow.moveTo(-14, -7);
-            arrow.lineTo(2, -7);
-            arrow.lineTo(2, -15);
-            arrow.lineTo(17, 0);
-            arrow.lineTo(2, 15);
-            arrow.lineTo(2, 7);
-            arrow.lineTo(-14, 7);
-            arrow.closePath();
-            g.setStroke(new BasicStroke(3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-            g.setColor(new Color(130, 75, 0, al(230 * fade)));
-            g.draw(arrow);
-            g.setColor(new Color(255, 250, 215, al(255 * fade)));
-            g.fill(arrow);
+            g.translate(x + T / 2.0, y + T / 2.0 + Math.sin(time * 9) * 2);
+            g.scale(pop, pop);
+            g.setColor(new Color(190, 50, 240, al(70 + 40 * Math.sin(time * 6))));
+            g.fill(new Ellipse2D.Double(-27, -25, 54, 54));
+            g.setColor(new Color(85, 30, 140));
+            g.fill(new Ellipse2D.Double(-18, -16, 36, 34));
+            g.fillPolygon(new int[]{-16, -9, -15}, new int[]{-8, -14, -26}, 3);   // tanduk
+            g.fillPolygon(new int[]{16, 9, 15}, new int[]{-8, -14, -26}, 3);
+            g.setColor(Color.WHITE);
+            g.fill(new Ellipse2D.Double(-12, -9, 10, 11));
+            g.fill(new Ellipse2D.Double(2, -9, 10, 11));
+            g.setColor(new Color(220, 30, 30));
+            g.fill(new Ellipse2D.Double(-8, -5, 5, 6));
+            g.fill(new Ellipse2D.Double(4, -5, 5, 6));
+            g.setColor(Color.WHITE);
+            g.fillPolygon(new int[]{-10, -6, -2, 2, 6, 10, 0}, new int[]{7, 13, 7, 13, 7, 13, 5}, 7);   // gigi
             g.setTransform(old);
-
-            // lingkaran hitung mundur
-            double frac = Math.max(0, Math.min(1, remain / (double) HINT_SHOW_MS));
-            g.setStroke(new BasicStroke(4f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-            g.setColor(new Color(255, 255, 255, al(230 * fade)));
-            g.draw(new Arc2D.Double(x + 3, y + 3, T - 6, T - 6, 90, -360 * frac, Arc2D.OPEN));
         }
 
         /** Bola api, gelombang kejut, dan serpihan saat ruangan meledak. */
@@ -957,7 +1049,7 @@ public final class MazeApp extends JPanel {
                 int a = al(255 * (1 - p * p));
                 float big = Math.min(W / 8f, H / 5f);
                 label(g, "LEVEL " + level, sans(big), new Color(255, 214, 90, a), W / 2.0, H * 0.42, true);
-                label(g, "Waktu " + secondsFor(level) + " detik", sans(big * 0.38f),
+                label(g, "Waktu " + totalMs / 1000 + " detik", sans(big * 0.38f),
                         new Color(235, 240, 255, a), W / 2.0, H * 0.56, true);
             }
 
@@ -984,8 +1076,9 @@ public final class MazeApp extends JPanel {
 
             if (phase == Phase.GAME_OVER) {
                 float big = Math.min(W / 7f, H / 4.5f);
-                labelFit(g, "GAME OVER", big, new Color(255, 70, 60), W / 2.0, H * 0.32, true, W * 0.92);
-                labelFit(g, "Ruangan meledak sebelum kamu sempat keluar!", Math.max(14f, big * 0.3f),
+                title(g, "GAME OVER", big, W / 2.0, H * 0.32, W * 0.85);
+                labelFit(g, caughtByMonster ? "Monster menangkapmu sebelum sempat keluar!"
+                                : "Ruangan meledak sebelum kamu sempat keluar!", Math.max(14f, big * 0.3f),
                         new Color(255, 225, 220), W / 2.0, H * 0.48, true, W * 0.92);
                 labelFit(g, "Sampai level " + level + "   |   " + runMoves + " langkah   |   " + runHints + " hint",
                         Math.max(13f, big * 0.26f), new Color(200, 205, 230), W / 2.0, H * 0.58, true, W * 0.92);
@@ -994,25 +1087,19 @@ public final class MazeApp extends JPanel {
             }
 
             if (phase == Phase.TITLE) {
-                g.setColor(new Color(8, 8, 20, 208));
+                g.setColor(new Color(8, 8, 20, 215));
                 g.fillRect(0, 0, W, H);
-                float big = Math.min(W / 8f, H / 5f);
-                float small = Math.max(12f, big * 0.26f);
-                labelFit(g, "MAZE ESCAPE", big, new Color(255, 214, 90), W / 2.0, H * 0.24, true, W * 0.92);
-                labelFit(g, "Keluar dari ruangan sebelum waktu habis!", Math.max(14f, big * 0.34f),
-                        new Color(235, 235, 250), W / 2.0, H * 0.38, true, W * 0.92);
-                String[] tips = {
-                    "Panah / WASD  =  bergerak",
-                    "H  =  Hint (menyala 4,5 detik, waktu dipotong 30 detik)",
-                    "R  =  kembali ke start (waktu tetap berjalan)",
-                    "Level 1 punya 60 detik. Makin tinggi level, makin lama waktunya.",
-                    "10 detik terakhir: alarm berbunyi dan ruangan berkedip merah!"
-                };
-                for (int i = 0; i < tips.length; i++) {
-                    labelFit(g, tips[i], small, new Color(190, 200, 230), W / 2.0, H * (0.50 + 0.075 * i), false, W * 0.92);
-                }
-                label(g, "Tekan ENTER atau klik MULAI", sans(Math.max(14f, big * 0.32f)),
-                        new Color(120, 240, 160, al(150 + 105 * Math.sin(time * 4))), W / 2.0, H * 0.90, true);
+                float big = Math.min(W / 6f, H / 3.5f);
+                title(g, "MAZE ESCAPE", big, W / 2.0, H * 0.28, W * 0.85);
+                labelFit(g, "Kabur sebelum waktu habis!", Math.max(16f, big * 0.3f),
+                        new Color(235, 235, 250), W / 2.0, H * 0.46, true, W * 0.9);
+                float small = Math.max(13f, big * 0.2f);
+                labelFit(g, "Panah / WASD jalan    H hint    R ke start", small,
+                        new Color(190, 200, 230), W / 2.0, H * 0.60, false, W * 0.9);
+                labelFit(g, "Waktu = langkah tercepat + 1 detik", small,
+                        new Color(255, 205, 100), W / 2.0, H * 0.68, false, W * 0.9);
+                label(g, "Pilih mode di bawah  (1 / 2)", sans(Math.max(15f, big * 0.24f)),
+                        new Color(120, 240, 160, al(150 + 105 * Math.sin(time * 4))), W / 2.0, H * 0.86, true);
             }
         }
 
