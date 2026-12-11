@@ -66,6 +66,43 @@ public final class Checks {
         require(g.route().get(1).equals(new Cell(1, 1)), "hint: next hint adjacent to new position");
     }
 
+    static void neighbourChecks() {
+        Maze m = new Maze("S#E", "...");
+        require(m.neighbours(new Cell(0, 1)).isEmpty(), "A: wall has no neighbours");
+        require(m.neighbours(new Cell(-1, 0)).isEmpty(), "A: out of bounds has no neighbours");
+        require(m.neighbours(new Cell(0, 0)).equals(List.of(new Cell(1, 0))), "A: corner");
+        require(m.neighbours(new Cell(1, 2)).equals(List.of(new Cell(0, 2), new Cell(1, 1))), "A: corner order");
+        require(m.neighbours(new Cell(1, 1)).equals(List.of(new Cell(1, 2), new Cell(1, 0))),
+            "A: corridor, order is up, right, down, left");
+
+        Maze j = new Maze("S..", "..E");
+        require(j.neighbours(new Cell(0, 1)).size() == 3, "A: junction has three neighbours");
+
+        Maze big = new Maze("S.#", "..#", "#.E");
+        for (int r = 0; r < big.height(); r++) {
+            for (int c = 0; c < big.width(); c++) {
+                Cell a = new Cell(r, c);
+                for (Cell b : big.neighbours(a)) {
+                    require(big.neighbours(b).contains(a), "A: edge must work in both directions");
+                }
+            }
+        }
+    }
+
+
+    static void generatorChecks() {
+     PathFinder bfs = new BfsFinder();
+        for (int level = 1; level <= 6; level++) {
+            for (int i = 0; i < 50; i++) {
+                Maze m = MazeApp.generate(level);
+                List <Cell> route = bfs.path(m, m.start(), m.exit());
+                require(!route.isEmpty(), "generate: level " + level + " must be solvable");
+                requireRoute(m, route, m.start(), m.exit(), route.size() - 1, "generate level " + level);
+                require(route.size() > 1, "generate: exit must differ from start");
+            }
+        }
+    }
+
     public static void main(String[] args) {
         Maze m = new Maze("S#E", "...");
         GameState g = new GameState(m, new BfsFinder());
@@ -83,7 +120,12 @@ public final class Checks {
         require(route.size() == 5 && route.get(0).equals(m.start())
                 && route.get(4).equals(m.exit()), "C: four-step detour");
                 System.out.println("First three milestones passed.");
+        neighbourChecks();
+        System.out.println("Neighbour checks passed.");
         week2();
         System.out.println("Week 2 checks passed.");
-   }
+        generatorChecks();
+        System.out.println("Generator checks passed.");
+    }
 }
+   
